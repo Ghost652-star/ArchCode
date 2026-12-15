@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any, AsyncIterator
 
 from archcode.agent import Agent, UsageEvent
+from archcode.webui.activity import ActivityStore
+from archcode.webui.observations import Observations
 from archcode.config import load_config
 from archcode.conversation.manager import ConversationManager
 from archcode.llm.client import create_client
@@ -40,6 +42,9 @@ class EventChannel:
     """
 
     def __init__(self) -> None:
+        self.run_id = uuid.uuid4().hex
+        self.base_history: list[dict] = []
+        self.permissions: dict[str, dict] = {}
         self._events: list[dict] = []
         self._subscribers: list[asyncio.Queue] = []
         self._done = False
@@ -51,7 +56,7 @@ class EventChannel:
 
     def publish(self, event: dict) -> None:
         self._seq += 1
-        ev = {"seq": self._seq, **event}
+        ev = {"seq": self._seq, "run_id": self.run_id, **event}
         self._events.append(ev)
         for q in self._subscribers:
             q.put_nowait(ev)
@@ -63,7 +68,7 @@ class EventChannel:
         for q in self._subscribers:
             q.put_nowait(None)
 
-    async def stream(self, after: int = -1) -> AsyncIterator[dict | None]:
+    async def stream(self, after: int = -1) -> AsyncIterator[dict]:
         """重放 after 之后的事件并实时跟随;运行结束时投递 None 哨兵。"""
         i = after + 1
         q: asyncio.Queue | None = None
@@ -107,7 +112,8 @@ class SessionRuntime:
         }
     )
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    events: EventChannel | None = None  # 当前运行的事件通道(非运行态为 None)
+    events: EventChannel | None = None  # 保留最近批次，支持迟到的订阅
+    accepted_messages: dict[str, dict] = field(default_factory=dict)
     # 运行中收到的排队消息(TUI 同款语义:FIFO,当前任务完成后逐条执行)
     pending: deque = field(default_factory=lambda: deque())
     # 会话级模型选择(provider_name, model):None = 尚未选择(跟随全局默认);
@@ -116,6 +122,26 @@ class SessionRuntime:
     # 上一条消息实际生成所用的模型:换模型时据此注入"换脑通知"(LLM+UI)
     last_used_model: str | None = None
     run_task: asyncio.Task | None = None
+
+    activity: ActivityStore | None = field(default=None, init=False)
+    observations: Observations | None = field(default=None, init=False)
+    pending_refs: deque = field(default_factory=deque)
+
+    def bind_activity(self):
+        manager = getattr(self.workspace, "session_manager", None)
+        if self.activity or self.session is None or not manager:
+            return
+        try:
+            self.activity = ActivityStore(manager.sessions_dir, self.session_id)
+        except (ValueError, OSError):
+            logger.warning("Activity history unavailable for %s", self.session_id)
+            return
+        self.observations = Observations(self)
+        self.activity.on_change = self.observations.notify
+        tasks = getattr(self.agent, "_task_manager", None)
+        if tasks is not None:
+            self.activity.bind(tasks)
+        self.agent._web_compression = self.observations.compression
 
     @property
     def running(self) -> bool:
@@ -271,9 +297,6 @@ class WorkspaceRuntime:
                 await self.mcp_manager.shutdown()
             except Exception as e:
                 logger.warning("[workspace] MCP 收尾失败(忽略): %s", e)
-        wt_manager = getattr(self.agent, "_worktree_manager", None)
-        if wt_manager is not None:
-            await wt_manager.shutdown_cleanup_task()
 
 
 class RuntimeRegistry:
@@ -305,6 +328,7 @@ class RuntimeRegistry:
 
     def register_session(self, rt: SessionRuntime) -> None:
         self.sessions[rt.session_id] = rt
+        rt.bind_activity()
 
     def session(self, session_id: str) -> SessionRuntime | None:
         rt = self.sessions.get(session_id)
@@ -316,6 +340,7 @@ class RuntimeRegistry:
 
     def drop_session(self, session_id: str) -> None:
         self.sessions.pop(session_id, None)
+        self._aliases = {k: v for k, v in self._aliases.items() if v != session_id}
 
     def running_session_ids(self) -> list[str]:
         return [rt.session_id for rt in self.sessions.values() if rt.running]
@@ -340,5 +365,18 @@ class RuntimeRegistry:
                 break
 
     async def shutdown(self) -> None:
+        tasks = [rt.run_task for rt in self.sessions.values() if rt.running]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for rt in self.sessions.values():
+            if rt.activity:
+                rt.activity.close()
+            if rt.session is not None:
+                rt.session.close()
+            wt_manager = getattr(rt.agent, "_worktree_manager", None)
+            if wt_manager is not None:
+                await wt_manager.shutdown_cleanup_task()
         for ws in self.workspaces.values():
             await ws.shutdown()

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { api } from '../api'
 import type { FileContent } from '../types'
 import { Markdown } from './ChatItems'
@@ -19,19 +19,18 @@ export default function FilePreview({ workspace, path, refreshSignal }: Props) {
   const [content, setContent] = useState<FileContent | null>(null)
   const [error, setError] = useState('')
 
-  const load = useCallback(async () => {
+  const [retry, setRetry] = useState(0)
+  useEffect(() => {
+    const controller = new AbortController()
     setError('')
     setContent(null)
-    try {
-      setContent(await api.readFile(workspace, path))
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-    }
-  }, [workspace, path])
-
-  useEffect(() => {
-    load()
-  }, [load, refreshSignal])
+    api.readFile(workspace, path, controller.signal).then((file) => {
+      if (!controller.signal.aborted) setContent(file)
+    }).catch((e) => {
+      if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e))
+    })
+    return () => controller.abort()
+  }, [workspace, path, refreshSignal, retry])
 
   const name = path.split('/').pop() ?? path
   const isMarkdown = /\.(md|markdown)$/i.test(path)
@@ -40,6 +39,7 @@ export default function FilePreview({ workspace, path, refreshSignal }: Props) {
     return (
       <div className={styles.root}>
         <div className={styles.hint}>{error}</div>
+        <button className={styles.retry} onClick={() => setRetry((n) => n + 1)}>重新加载</button>
       </div>
     )
   }
@@ -62,6 +62,10 @@ export default function FilePreview({ workspace, path, refreshSignal }: Props) {
   const lineCount = text === '' ? 0 : text.split('\n').length
   return (
     <div className={styles.root}>
+      <div className={styles.path} title={path}>
+        <span>{path}</span>
+        <span>{lineCount} 行</span>
+      </div>
       {isMarkdown ? (
         <div className={styles.markdownScroll}>
           <Markdown text={text} />

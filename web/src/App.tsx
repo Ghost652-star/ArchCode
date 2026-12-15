@@ -1,767 +1,189 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { api, subscribeEvents } from './api'
-import type { ContextInfo, Item, PermissionState, SessionInfo, TodoItem, UsageTotal } from './types'
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { api } from './api'
+import { useSessions } from './hooks/useSessions'
+import { useResizablePanels } from './hooks/useResizablePanels'
 import Sidebar from './components/Sidebar'
 import Composer from './components/Composer'
-import PermissionDialog from './components/PermissionDialog'
-import StatusBar from './components/StatusBar'
-import SettingsPanel from './components/SettingsPanel'
+
+import { ListTree, Search, Folder, FolderOpen, PanelLeft, PanelRight, ScanSearch, ListChecks, Files, ChevronRight } from 'lucide-react'
 import FilePanel from './components/FilePanel'
-import TaskMonitor from './components/TaskMonitor'
+import { useActivity } from './hooks/useActivity'
 import TodoPanel from './components/TodoPanel'
 import { ChatItems } from './components/ChatItems'
 import styles from './App.module.css'
 
-const WS_KEY = 'ac-workspaces'
-const ACTIVE_WS_KEY = 'ac-active-workspace'
+const PermissionDialog = lazy(() => import('./components/PermissionDialog'))
+const SessionOverview = lazy(() => import('./components/SessionOverview'))
+const CommandPalette = lazy(() => import('./components/CommandPalette'))
+const SettingsPanel = lazy(() => import('./components/SettingsPanel'))
 
-// ── 三栏几何常量(设计 §11.2,数值可微调)──────────────────
-const SIDEBAR_MIN = 264
-const SIDEBAR_MAX = 420
-const SIDEBAR_DEFAULT = 280
-const SIDEBAR_COLLAPSED = 56
-const FILES_MIN = 300
-const FILES_MAX_RATIO = 0.62
-const FILES_DEFAULT_RATIO = 0.34
-
-function loadNum(key: string, fallback: number): number {
-  const raw = Number(localStorage.getItem(key))
-  return Number.isFinite(raw) && raw > 0 ? raw : fallback
-}
-function loadBool(key: string, fallback: boolean): boolean {
-  const raw = localStorage.getItem(key)
-  return raw === null ? fallback : raw === '1'
-}
-function loadWorkspaces(): string[] {
-  try {
-    const raw = JSON.parse(localStorage.getItem(WS_KEY) ?? '[]')
-    return Array.isArray(raw) ? raw.filter((x) => typeof x === 'string') : []
-  } catch {
-    return []
-  }
-}
-
-function clampWidth(px: number, min: number, max: number): number {
-  return Math.min(Math.round(max), Math.max(min, Math.round(px)))
-}
-
-/** /api/history → 渲染条目(打开会话/完成刷新共用):工具行按 tool_use_id 配对回填。 */
-function historyToItems(history: Array<Record<string, unknown>>): Item[] {
-  const restored: Item[] = []
-  for (const m of history) {
-    const role = m['role']
-    const content = String(m['content'] ?? '')
-    const ts = Number(m['created_at'] ?? 0) || undefined
-    const uses = Array.isArray(m['tool_uses']) ? m['tool_uses'] : []
-    for (const u of uses) {
-      restored.push({
-        kind: 'tool',
-        toolId: String(u['tool_use_id'] ?? ''),
-        toolName: String(u['tool_name'] ?? ''),
-        args: (u['arguments'] as Record<string, unknown>) ?? {},
-        output: '',
-        isError: false,
-        running: false,
-      })
-    }
-    const results = Array.isArray(m['tool_results']) ? m['tool_results'] : []
-    for (const r of results) {
-      const tool = [...restored]
-        .reverse()
-        .find((i) => i.kind === 'tool' && i.toolId === String(r['tool_use_id'] ?? ''))
-      if (tool && tool.kind === 'tool') {
-        tool.output = String(r['content'] ?? '')
-        tool.isError = Boolean(r['is_error'])
-      }
-    }
-    if (role === 'user' && content.startsWith('<model-switch>')) {
-      // 模型切换通知:持久化在会话里,恢复时渲染成分隔条而非用户气泡
-      restored.push({
-        kind: 'modelSwitch',
-        text: content.replace(/<\/?model-switch>/g, '').trim(),
-      })
-      continue
-    }
-    if (role === 'user' && content) restored.push({ kind: 'user', text: content, ts })
-    if (role === 'assistant' && content)
-      restored.push({ kind: 'assistant', text: content, running: false })
-  }
-  return restored
-}
-
-/** 流结束后把仍在转动的条目落定(仅这三类携带 running 标志);思考行补时长。 */
-function settleRunning(items: Item[]): void {
-  const now = Date.now()
-  for (const item of items) {
-    if (item.kind === 'reasoning') {
-      if (item.running) {
-        item.running = false
-        if (item.startTs && !item.elapsed) item.elapsed = now - item.startTs
-      }
-    } else if (item.kind === 'tool' || item.kind === 'assistant') {
-      item.running = false
-    }
-  }
-}
-
-/** 思考行落定:下一条过程项(工具/文本)出现即思考结束,补时长。 */
-function settleReasoning(list: Item[]): void {
-  const last = list[list.length - 1]
-  if (last && last.kind === 'reasoning' && last.running) {
-    last.running = false
-    if (last.startTs && !last.elapsed) last.elapsed = Date.now() - last.startTs
-  }
-}
-
-const norm = (p: string) => p.replace(/\\/g, '/').toLowerCase()
+const suggestions = [
+  { icon: Files, name: '了解项目', prompt: '请梳理当前项目的目录结构、入口文件和核心模块，推荐一条代码阅读路线。' },
+  { icon: ScanSearch, name: '审查改动', prompt: '请审查当前工作区的未提交改动，按影响排序，指出可能的回归和缺少的测试。' },
+  { icon: ListChecks, name: '制定计划', prompt: '先分析相关代码，列出实施步骤和验证方法，暂时不要修改文件。我的目标是：' },
+]
 
 export default function App() {
-  const [items, setItems] = useState<Item[]>([])
-  const [running, setRunning] = useState(false)
-  const [permission, setPermission] = useState<PermissionState | null>(null)
-  const [usage, setUsage] = useState<UsageTotal | null>(null)
-  const [todos, setTodos] = useState<TodoItem[]>([])
-  const [runningIds, setRunningIds] = useState<string[]>([])
-  const [sessionsByWs, setSessionsByWs] = useState<Record<string, SessionInfo[]>>({})
-  const [perm, setPerm] = useState({ mode: 'default', planMode: false })
-  const [sessionModel, setSessionModel] = useState<{
-    provider: string
-    model: string
-    override: boolean
-  } | null>(null)
-  const [modelName, setModelName] = useState('')
-  const [providers, setProviders] = useState<
-    Array<{ name: string; model: string; protocol: string }>
-  >([])
-  const [context, setContext] = useState<ContextInfo | null>(null)
-  const [workspaces, setWorkspaces] = useState<string[]>(loadWorkspaces)
-  // 同步镜像:异步回调(refreshSessions/addWorkspace)里读 ref,避开闭包捕获旧清单
-  const workspacesRef = useRef<string[]>(workspaces)
-  const [activeWorkspace, setActiveWorkspace] = useState(() => {
-    // 只接受仍在工作区清单里的持久值;避免旧 localStorage 指向已移除目录,
-    // 导致右栏占着一整列却渲染不出内容。
-    const saved = localStorage.getItem(ACTIVE_WS_KEY) ?? ''
-    return workspaces.includes(saved) ? saved : ''
-  })
-  // 当前打开的对话(草稿或已落盘)——多会话并行下"看哪里"与"跑哪里"解耦
-  const [openSession, setOpenSession] = useState<{ id: string; workspace: string } | null>(
-    null,
-  )
+  const [palette, setPalette] = useState<string | null>(null)
+  const [section, setSection] = useState('models')
   const [settingsOpen, setSettingsOpen] = useState(false)
-  // ── 三栏布局状态(设计 §11.5:宽度偏好进 localStorage)──────────
-  const [sidebarW, setSidebarW] = useState(() =>
-    clampWidth(loadNum('ac-sidebar-w', SIDEBAR_DEFAULT), SIDEBAR_MIN, SIDEBAR_MAX),
-  )
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
-    loadBool('ac-sidebar-collapsed', false),
-  )
-  const [filesOpen, setFilesOpen] = useState(() => loadBool('ac-files-open', true))
-  const [filesW, setFilesW] = useState(() =>
-    clampWidth(
-      loadNum('ac-files-w', Math.round(window.innerWidth * FILES_DEFAULT_RATIO)),
-      FILES_MIN,
-      Math.max(FILES_MIN, window.innerWidth * FILES_MAX_RATIO),
-    ),
-  )
-  const [dragging, setDragging] = useState(false)
-  const [animating, setAnimating] = useState(false)
-  const itemsRef = useRef<Item[]>([])
-  const rafRef = useRef(0)
-  const runStartRef = useRef(0)
-  const unsubRef = useRef<(() => void) | null>(null)
-  // 智能滚底(§13-A3):距底 >80px 视为"脱离底部",不再跟随
-  const scrollRef = useRef<HTMLDivElement>(null)
-  const detachedRef = useRef(false)
-  const [detached, setDetached] = useState(false)
-
-  const openRef = useRef(openSession)
-  openRef.current = openSession
-  const activeWsRef = useRef(activeWorkspace)
-  activeWsRef.current = activeWorkspace
-
-  const openWs = openSession?.workspace ?? activeWorkspace
-  const openId = openSession?.id ?? null
-  const openRunning = openId !== null && runningIds.includes(openId)
-  // 文件面板必须“开关打开 + 有工作区”才占列;否则第三列会留下一条空白
-  const showFiles = filesOpen && Boolean(openWs)
-
-  /** itemsRef 变更后 rAF 批量刷新(高频 delta 不逐条 setState)。 */
-  const render = useCallback(() => {
-    if (rafRef.current) return
-    rafRef.current = requestAnimationFrame(() => {
-      rafRef.current = 0
-      setItems([...itemsRef.current])
-    })
-  }, [])
-
-  const refreshSessions = useCallback(async () => {
-    const list = workspacesRef.current
-    const rows = await Promise.all(
-      list.map(async (ws) => {
-        try {
-          return [ws, await api.sessionsByWorkspace(ws)] as const
-        } catch {
-          return [ws, [] as SessionInfo[]] as const
-        }
-      }),
-    )
-    const map: Record<string, SessionInfo[]> = {}
-    for (const [ws, list] of rows) map[ws] = list
-    setSessionsByWs(map)
-  }, [])
-
-  const refreshMeta = useCallback(async () => {
-    try {
-      const st = await api.state()
-      setRunningIds(st.running_session_ids)
-      const m = await api.model()
-      setModelName(m.current)
-      setProviders(m.providers)
-      await refreshSessions()
-      const sid = openRef.current?.id
-      if (sid) {
-        api.context(sid).then(setContext).catch(() => {})
-        api.usage(sid).then(setUsage).catch(() => {})
-        api.todo(sid).then((r) => setTodos(r.todos)).catch(() => {})
-        api.permissionMode(sid).then((r) => setPerm({ mode: r.mode, planMode: r.plan_mode })).catch(() => {})
-      } else {
-        setContext(null)
-        setUsage(null)
-        setTodos([])
-      }
-    } catch {
-      /* 服务端未就绪时静默 */
-    }
-  }, [refreshSessions])
-
-  // 启动:把本地工作区清单注册到服务端,拉一次元数据
+  const [reloadVersion, setReloadVersion] = useState(0)
+  const [toast, setToast] = useState('')
+  const notify = useCallback((message: string) => setToast(message), [])
   useEffect(() => {
-    ;(async () => {
-      for (const ws of loadWorkspaces()) {
-        try {
-          await api.registerWorkspace(ws)
-        } catch {
-          /* 目录不存在等:保留在本地清单,切换时给出提示 */
-        }
+    if (!toast) return
+    const timer = window.setTimeout(() => setToast(''), 4500)
+    return () => clearTimeout(timer)
+  }, [toast])
+  const chat = useSessions(notify)
+  const { session, workspaces, sessionsByWs, runningIds, statusById, addWorkspace } = chat
+  const activeWorkspace = session?.workspace ?? ''
+  const openWs = activeWorkspace
+  const openId = session?.id ?? null
+  const running = Boolean(session?.runId)
+  const items = session?.items ?? []
+  const { current: modelName, providers } = chat.model
+  const permission = session?.permissions.values().next().value
+  const {
+    overview, overviewVisible, docked, overlay, openOverview, pinOverview, closeOverview,
+    sidebarCollapsed, sidebarW, filesW, showFiles, dragging, animating, toggleSidebarCollapsed,
+    toggleFiles, onSidebarStart, onSidebarDrag, onFilesStart, onFilesDrag, onDragEnd,
+    gridTemplateColumns, sidebarDrawer, filesDrawer, mobile, closeDrawers, openFile, fileRequest, openGit, gitRequest,
+  } = useResizablePanels(openWs)
+  const activity = useActivity(openId ?? '', overviewVisible, session?.activityVersion ?? 0)
+  const overviewPanel = useRef<HTMLElement>(null)
+  const overviewTrigger = useRef<HTMLButtonElement>(null)
+  const focusBeforeOverview = useRef<HTMLElement | null>(null)
+  const closing = useRef<Animation | null>(null)
+  const [returnToOverview, setReturnToOverview] = useState(false)
+  const [overviewKey, setOverviewKey] = useState(0)
+  function showOverview(page = 'summary') {
+    closing.current?.cancel()
+    if (!overviewVisible) focusBeforeOverview.current = document.activeElement as HTMLElement
+    setReturnToOverview(false)
+    setOverviewKey(k => k + 1)
+    openOverview(page)
+  }
+  function dismissOverview() {
+    const back = focusBeforeOverview.current
+    const el = overviewPanel.current
+    const finish = () => {
+      if (!el || el.isConnected) {
+        closeOverview()
+        const target = back?.isConnected && back !== document.body ? back : overviewTrigger.current
+        target?.focus({ preventScroll: true })
       }
-      await refreshMeta()
-    })()
-    // 仅启动时执行一次
-  }, [])
-
-  // 激活工作区必须存在于清单里:无则默认第一个,指向已移除目录则回落
-  useEffect(() => {
-    if (activeWorkspace && !workspaces.includes(activeWorkspace)) {
-      setActiveWorkspace(workspaces[0] ?? '')
-    } else if (!activeWorkspace && workspaces.length) {
-      setActiveWorkspace(workspaces[0])
     }
-  }, [workspaces, activeWorkspace])
-
-  // 打开会话:加载其历史(静态快照;运行中的实时跟播为 v2)
+    if (!docked && el && document.documentElement.dataset.motion !== 'reduced' &&
+        !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      closing.current?.cancel()
+      closing.current = el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 120 })
+      closing.current.onfinish = finish
+    } else finish()
+  }
   useEffect(() => {
-    if (!openId) {
-      itemsRef.current = []
-      setItems([])
-      return
+    if (!overviewVisible) return
+    const panel = overviewPanel.current
+    if (!docked && !document.querySelector('dialog[open]')) panel?.focus({ preventScroll: true })
+    function outside(event: PointerEvent) {
+      if (docked || document.querySelector('dialog[open]')) return
+      const target = event.target as Node
+      if (!panel?.contains(target) && !overviewTrigger.current?.contains(target)) closeOverview()
     }
-    let cancelled = false
-    ;(async () => {
-      try {
-        const history = await api.history(openId)
-        if (cancelled) return
-        const restored = historyToItems(history)
-        itemsRef.current = restored
-        setItems([...restored])
-      } catch {
-        /* 草稿尚无历史:静默 */
-      }
-    })()
+    function escape(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.key !== 'Escape' || document.querySelector('dialog[open]')) return
+      if (!docked || panel?.contains(event.target as Node)) dismissOverview()
+    }
+    document.addEventListener('pointerdown', outside)
+    document.addEventListener('keydown', escape)
     return () => {
-      cancelled = true
+      closing.current?.cancel()
+      document.removeEventListener('pointerdown', outside)
+      document.removeEventListener('keydown', escape)
     }
-  }, [openId])
-
-  // 打开会话的权限模式/计划模式/生效模型回显
-  useEffect(() => {
-    if (!openId) return
-    api.permissionMode(openId).then((r) => setPerm({ mode: r.mode, planMode: r.plan_mode })).catch(() => {})
-    api
-      .sessionModel(openId)
-      .then((r) => setSessionModel({ provider: r.provider, model: r.model, override: r.override }))
-      .catch(() => {})
-  }, [openId])
-
-  // 打开的会话正在后台运行:轮询状态,完成时自动刷新历史
-  const prevRunningRef = useRef(false)
-  useEffect(() => {
-    // 任意会话在跑就轮询(不限当前打开的):驱动侧栏转圈与完成检测
-    if (runningIds.length === 0) {
-      prevRunningRef.current = false
-      return
-    }
-    const timer = setInterval(async () => {
-      try {
-        const st = await api.state()
-        setRunningIds(st.running_session_ids)
-      } catch {
-        /* ignore */
-      }
-    }, 3000)
-    return () => clearInterval(timer)
-  }, [runningIds.length > 0])
-  useEffect(() => {
-    if (prevRunningRef.current && !openRunning && openId) {
-      ;(async () => {
-        try {
-          const history = await api.history(openId)
-          itemsRef.current = historyToItems(history)
-          setItems([...itemsRef.current])
-        } catch {
-          /* ignore */
-        }
-        await refreshMeta()
-      })()
-    }
-    prevRunningRef.current = openRunning
-  }, [openRunning, openId, refreshMeta])
-
-  // 新条目自动滚底(§13-A3:near-bottom 才跟随,不拽上翻的用户)
-  useEffect(() => {
+  }, [overviewVisible, docked])
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const [detached, setDetached] = useState(false)
+  useLayoutEffect(() => {
     const el = scrollRef.current
-    if (el && !detachedRef.current) el.scrollTop = el.scrollHeight
-  }, [items])
-
-  const onScroll = useCallback(() => {
+    if (!el || !session) return
+    el.scrollTop = session.scrollTop ?? el.scrollHeight
+    setDetached(session.scrollTop !== null)
+  }, [session])
+  useLayoutEffect(() => {
     const el = scrollRef.current
-    if (!el) return
-    const d = el.scrollHeight - el.scrollTop - el.clientHeight > 80
-    if (d !== detachedRef.current) {
-      detachedRef.current = d
-      setDetached(d)
-    }
-  }, [])
-
-  const jumpToBottom = useCallback(() => {
+    if (el && session?.scrollTop === null) el.scrollTop = el.scrollHeight
+  })
+  function onScroll() {
     const el = scrollRef.current
-    if (el) el.scrollTop = el.scrollHeight
-    detachedRef.current = false
+    if (!el || !session) return
+    const away = el.scrollHeight - el.scrollTop - el.clientHeight > 80
+    session.scrollTop = away ? el.scrollTop : null
+    setDetached(away)
+  }
+  function jumpToBottom() {
+    if (session) session.scrollTop = null
     setDetached(false)
-  }, [])
-
-  const handleEvent = useCallback(
-    (event: { type: string; [k: string]: unknown }) => {
-      const list = itemsRef.current
-      const last = list[list.length - 1]
-      switch (event.type) {
-        case 'thinking': {
-          const text = String(event['text'] ?? '')
-          if (last && last.kind === 'reasoning' && last.running) {
-            last.text += text
-          } else {
-            settleReasoning(list)
-            list.push({ kind: 'reasoning', text, running: true, startTs: Date.now() })
-          }
-          break
-        }
-        case 'text': {
-          const text = String(event['text'] ?? '')
-          if (last && last.kind === 'assistant' && last.running) {
-            last.text += text
-          } else {
-            settleReasoning(list)
-            list.push({
-              kind: 'assistant',
-              text,
-              running: true,
-              ts: Number(event['ts'] ?? 0) || undefined,
-            })
-          }
-          break
-        }
-        case 'tool_use': {
-          settleReasoning(list)
-          list.push({
-            kind: 'tool',
-            toolId: String(event['tool_id']),
-            toolName: String(event['tool_name']),
-            args: (event['arguments'] as Record<string, unknown>) ?? {},
-            output: '',
-            isError: false,
-            running: true,
-          })
-          break
-        }
-        case 'tool_result': {
-          const toolId = String(event['tool_id'])
-          const tool = [...list].reverse().find((i) => i.kind === 'tool' && i.toolId === toolId)
-          if (tool && tool.kind === 'tool') {
-            tool.output = String(event['output'] ?? '')
-            tool.isError = Boolean(event['is_error'])
-            tool.running = false
-            tool.elapsed = Number(event['elapsed'] ?? 0)
-          }
-          if (Array.isArray(event['todos'])) setTodos(event['todos'] as TodoItem[])
-          break
-        }
-        case 'permission_request': {
-          setPermission({
-            requestId: String(event['request_id']),
-            toolName: String(event['tool_name'] ?? ''),
-            reason: String(event['reason'] ?? ''),
-            question: (event['question'] as string) ?? null,
-            options: (event['options'] as string[]) ?? null,
-            multiSelect: Boolean(event['multi_select']),
-          })
-          break
-        }
-        case 'error': {
-          list.push({ kind: 'error', message: String(event['message'] ?? '') })
-          break
-        }
-        case 'usage': {
-          // 增量累加做即时反馈;完成后的 refreshMeta 用 /api/usage 真值对齐
-          setUsage((prev) => {
-            const next = {
-              input_tokens: (prev?.input_tokens ?? 0) + Number(event['input_tokens'] ?? 0),
-              output_tokens: (prev?.output_tokens ?? 0) + Number(event['output_tokens'] ?? 0),
-              cache_read: (prev?.cache_read ?? 0) + Number(event['cache_read'] ?? 0),
-              cache_creation: (prev?.cache_creation ?? 0) + Number(event['cache_creation'] ?? 0),
-              llm_rounds: (prev?.llm_rounds ?? 0) + 1,
-              total_tokens: 0,
-              cache_hit: null as number | null,
-            }
-            const billed = next.input_tokens + next.cache_read + next.cache_creation
-            next.total_tokens = billed + next.output_tokens
-            next.cache_hit = billed > 0 ? next.cache_read / billed : null
-            return next
-          })
-          break
-        }
-        case 'compact_started': {
-          list.push({
-            kind: 'compact',
-            state: 'running',
-            mode: String(event['mode'] ?? ''),
-            totalChars: 0,
-          })
-          break
-        }
-        case 'compact_progress': {
-          for (let i = list.length - 1; i >= 0; i--) {
-            const it = list[i]
-            if (it.kind === 'compact' && it.state === 'running') {
-              it.totalChars = Number(event['total_chars'] ?? 0)
-              break
-            }
-          }
-          break
-        }
-        case 'compact_finished': {
-          for (let i = list.length - 1; i >= 0; i--) {
-            const it = list[i]
-            if (it.kind === 'compact' && it.state === 'running') {
-              const success = Boolean(event['success'])
-              it.state = success ? 'done' : 'failed'
-              it.dropped = Number(event['dropped'] ?? 0)
-              it.summaryPreview = String(event['summary_preview'] ?? '')
-              it.error = String(event['error'] ?? '')
-              break
-            }
-          }
-          // 压缩会即时改写上下文占用,主动刷一次(不等下一次 refreshMeta)
-          const sid = openRef.current?.id
-          if (sid) api.context(sid).then(setContext).catch(() => {})
-          break
-        }
-        case 'queued': {
-          // 运行中入队的服务端回执(TUI 同款提示语义)
-          const pos = Number(event['position'] ?? 0)
-          const t = String(event['text'] ?? '')
-          list.push({
-            kind: 'notice',
-            text: `已加入队列（第 ${pos} 位），当前任务完成后执行：${t}`,
-          })
-          break
-        }
-        case 'model_switched': {
-          // 服务端换脑通知:渲染成分隔条(持久化消息恢复时同样渲染)
-          list.push({
-            kind: 'modelSwitch',
-            text: `模型已切换：${String(event['from'] ?? '')} → ${String(event['to'] ?? '')}`,
-          })
-          break
-        }
-        case 'notice': {
-          list.push({ kind: 'notice', text: String(event['text'] ?? '') })
-          break
-        }
-        case 'retry': {
-          const wait = Number(event['wait'] ?? 0)
-          list.push({
-            kind: 'notice',
-            text: `请求失败，${wait > 0 ? `${wait}s 后` : ''}自动重试：${String(event['reason'] ?? '')}`,
-          })
-          break
-        }
-        case 'session_renamed': {
-          // 草稿落盘换正式 id:后续 state/history/abort 都按新 id 寻址
-          const newId = String(event['session_id'] ?? '')
-          const cur = openRef.current
-          if (newId && cur && cur.id !== newId) {
-            setOpenSession({ id: newId, workspace: cur.workspace })
-          }
-          break
-        }
-        case 'loop_complete': {
-          settleRunning(list)
-          list.push({
-            kind: 'turnEnd',
-            steps: Number(event['total_turns'] ?? 0),
-            elapsed: runStartRef.current ? Date.now() - runStartRef.current : 0,
-          })
-          break
-        }
-        default:
-          break
+  }
+  function newSession() {
+    closeDrawers()
+    if (openWs) void chat.open(openWs, undefined, true)
+  }
+  function openWorkspaceSession(ws: string, id?: string) {
+    closeDrawers()
+    return chat.open(ws, id)
+  }
+  function openSettingsPage(id: string) {
+    setSection(id)
+    closeDrawers()
+    setSettingsOpen(true)
+  }
+  function openSettings() { openSettingsPage('models') }
+  function showPalette(prefix = '') {
+    closeDrawers()
+    setPalette(prefix)
+  }
+  useEffect(() => {
+    function shortcut(e: KeyboardEvent) {
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented || e.altKey ||
+          !(e.ctrlKey || e.metaKey) || permission || settingsOpen || palette !== null ||
+          document.querySelector('dialog[open]')) return
+      const key = (e.shiftKey ? 'shift+' : '') + e.key.toLowerCase()
+      const actions: Record<string, () => void> = {
+        k: () => showPalette(), 'shift+o': () => showPalette('@'),
+        'shift+l': newSession, b: toggleSidebarCollapsed, ',': openSettings,
       }
-      render()
-    },
-    [render],
-  )
-
-  const onRunEnd = useCallback(async () => {
-    setRunning(false)
-    unsubRef.current?.()
-    unsubRef.current = null
-    const sid = openRef.current?.id
-    if (sid) {
-      try {
-        const history = await api.history(sid)
-        itemsRef.current = historyToItems(history)
-        setItems([...itemsRef.current])
-      } catch {
-        /* ignore */
-      }
+      const action = actions[key]
+      if (!action || (key === 'shift+l' && !openWs)) return
+      e.preventDefault()
+      if (!e.repeat) action()
     }
-    await refreshMeta()
-  }, [refreshMeta])
-
-  const send = useCallback(
-    async (text: string) => {
-      if (!text.trim() || !activeWorkspace) return
-      const sid = openRef.current?.id
-      // 排队路径(TUI 同款):会话运行中再发=入队,FIFO 批尾执行。
-      // 不重复订阅/不置运行态;提示行由 wire 的 queued 事件带回来。
-      if (sid && running) {
-        try {
-          await api.chat(sid, text)
-        } catch (e) {
-          itemsRef.current = [
-            ...itemsRef.current,
-            { kind: 'error', message: e instanceof Error ? e.message : String(e) },
-          ]
-          setItems([...itemsRef.current])
-        }
-        return
-      }
-      const ws = openRef.current?.workspace ?? activeWorkspace
-      let runSid = sid
-      try {
-        if (!runSid) {
-          const r = await api.newSession(ws)
-          runSid = r.session_id
-          setOpenSession({ id: runSid, workspace: ws })
-        }
-      } catch (e) {
-        itemsRef.current = [
-          ...itemsRef.current,
-          { kind: 'error', message: e instanceof Error ? e.message : String(e) },
-        ]
-        setItems([...itemsRef.current])
-        return
-      }
-      runStartRef.current = Date.now()
-      itemsRef.current = [...itemsRef.current, { kind: 'user', text, ts: Date.now() }]
-      setItems([...itemsRef.current])
-      setRunning(true)
-      unsubRef.current?.()
-      unsubRef.current = subscribeEvents(runSid, handleEvent, () => {
-        void onRunEnd()
-      })
-      try {
-        await api.chat(runSid, text)
-        // 乐观标记:转圈立即出现,不等 3s 轮询
-        setRunningIds((prev) => (prev.includes(runSid) ? prev : [...prev, runSid]))
-      } catch (e) {
-        itemsRef.current = [
-          ...itemsRef.current,
-          { kind: 'error', message: e instanceof Error ? e.message : String(e) },
-        ]
-        setItems([...itemsRef.current])
-        setRunning(false)
-        unsubRef.current?.()
-        unsubRef.current = null
-      }
-    },
-    [running, activeWorkspace, handleEvent, onRunEnd],
-  )
-
-  const abort = useCallback(async () => {
-    const sid = openRef.current?.id
-    if (sid) {
-      try {
-        await api.abort(sid)
-      } catch {
-        /* ignore */
-      }
-    }
-  }, [])
-
-  const newSession = useCallback(async () => {
-    if (!activeWorkspace) return
-    try {
-      const r = await api.newSession(activeWorkspace)
-      unsubRef.current?.()
-      unsubRef.current = null
-      setOpenSession({ id: r.session_id, workspace: activeWorkspace })
-      itemsRef.current = []
-      setItems([])
-      setRunning(false)
-      setContext(null)
-      setUsage(null)
-      setTodos([])
-      setPerm({ mode: 'default', planMode: false })
-      setSessionModel(null)
-      await refreshMeta()
-    } catch {
-      /* ignore */
-    }
-  }, [activeWorkspace, refreshMeta])
-
-  /** 跨项目打开会话:切视图 + 确保运行时(从磁盘恢复)+ 历史加载由 openId 效应接管。 */
-  const openWorkspaceSession = useCallback(
-    async (ws: string, id: string) => {
-      localStorage.setItem(ACTIVE_WS_KEY, ws)
-      setActiveWorkspace(ws)
-      try {
-        await api.resume(id, ws)
-      } catch (e) {
-        alert(e instanceof Error ? e.message : String(e))
-        return
-      }
-      setOpenSession({ id, workspace: ws })
-      await refreshMeta()
-    },
-    [refreshMeta],
-  )
-
-  const answerPermission = useCallback(
-    async (body: { allowed?: boolean; answer?: string }) => {
-      if (!permission) return
-      try {
-        await api.answerPermission(permission.requestId, body)
-      } catch {
-        /* ignore */
-      }
-      setPermission(null)
-    },
-    [permission],
-  )
-
-  const addWorkspace = useCallback(
-    async (path: string) => {
-      const normalized = path.trim()
-      if (!normalized) return
-      try {
-        await api.registerWorkspace(normalized)
-      } catch (e) {
-        alert(e instanceof Error ? e.message : String(e))
-        return
-      }
-      const cur = workspacesRef.current
-      const exists = cur.some((p) => norm(p) === norm(normalized))
-      const next = exists ? cur : [...cur, normalized]
-      workspacesRef.current = next
-      setWorkspaces(next)
-      localStorage.setItem(WS_KEY, JSON.stringify(next))
-      localStorage.setItem(ACTIVE_WS_KEY, normalized)
-      setActiveWorkspace(normalized)
-      await refreshMeta()
-    },
-    [refreshMeta],
-  )
-
-  const switchWorkspace = useCallback((path: string) => {
-    // 工作区点击 = 切换"新对话的落点 + 侧栏视图";运行中的对话不受影响
-    localStorage.setItem(ACTIVE_WS_KEY, path)
-    setActiveWorkspace(path)
-  }, [])
-
-  // 会话改名/删除后的刷新:删除的是打开的会话时清空对话区
-  const handleSessionsChanged = useCallback(
-    async (deletedId: string | null) => {
-      if (deletedId && openRef.current?.id === deletedId) {
-        unsubRef.current?.()
-        unsubRef.current = null
-        setOpenSession(null)
-        itemsRef.current = []
-        setItems([])
-      }
-      await refreshMeta()
-    },
-    [refreshMeta],
-  )
-
-  // ── 三栏交互(设计 §11.3/§11.4)────────────────────────────────
-  // 折叠/展开是离散切换:才给轨道过渡动画;拖拽与窗口缩放一律瞬时。
-  const fireAnimating = useCallback(() => {
-    setAnimating(true)
-    window.setTimeout(() => setAnimating(false), 320)
-  }, [])
-
-  const toggleSidebarCollapsed = useCallback(() => {
-    const next = !sidebarCollapsed
-    setSidebarCollapsed(next)
-    localStorage.setItem('ac-sidebar-collapsed', next ? '1' : '0')
-    fireAnimating()
-  }, [sidebarCollapsed, fireAnimating])
-
-  const toggleFiles = useCallback(() => {
-    const next = !filesOpen
-    setFilesOpen(next)
-    localStorage.setItem('ac-files-open', next ? '1' : '0')
-    fireAnimating()
-  }, [filesOpen, fireAnimating])
-
-  // 拖拽基点冻结在手势开始时的渲染宽度
-  const sidebarBase = useRef(0)
-  const filesBase = useRef(0)
-  const onSidebarStart = useCallback(() => {
-    sidebarBase.current = sidebarW
-    setDragging(true)
-  }, [sidebarW])
-  const onSidebarDrag = useCallback((dx: number) => {
-    const next = clampWidth(sidebarBase.current + dx, SIDEBAR_MIN, SIDEBAR_MAX)
-    setSidebarW(next)
-    localStorage.setItem('ac-sidebar-w', String(next))
-  }, [])
-  const onFilesStart = useCallback(() => {
-    filesBase.current = filesW
-    setDragging(true)
-  }, [filesW])
-  const onFilesDrag = useCallback((dx: number) => {
-    const next = clampWidth(
-      filesBase.current - dx,
-      FILES_MIN,
-      Math.max(FILES_MIN, window.innerWidth * FILES_MAX_RATIO),
-    )
-    setFilesW(next)
-    localStorage.setItem('ac-files-w', String(next))
-  }, [])
-  const onDragEnd = useCallback(() => setDragging(false), [])
-
+    window.addEventListener('keydown', shortcut)
+    return () => window.removeEventListener('keydown', shortcut)
+  })
+  useEffect(() => {
+    if (permission) setPalette(null)
+  }, [permission])
+  function reload() {
+    setReloadVersion(n => n + 1)
+    void chat.refreshModel()
+    if (session) void chat.metadata(session)
+  }
   const isEmpty = items.length === 0
+  const stack = useRef<HTMLDivElement>(null)
+  const firstSend = useRef<number | null>(null)
+  useLayoutEffect(() => {
+    const editor = stack.current?.querySelector('textarea')
+    if (!isEmpty && firstSend.current !== null && stack.current && editor &&
+        document.documentElement.dataset.motion !== 'reduced' &&
+        !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      const offset = firstSend.current - editor.getBoundingClientRect().top
+      stack.current.animate([{ transform: 'translateY(' + offset + 'px)' }, { transform: 'none' }],
+        { duration: 280, easing: 'cubic-bezier(.22,.72,.2,1)' })
+    }
+    firstSend.current = null
+  }, [isEmpty, session])
+  const title = sessionsByWs[openWs]?.find(entry => entry.id === openId)?.title
   const activeBaseName = activeWorkspace
     ? activeWorkspace.split(/[\\/]/).filter(Boolean).pop() ?? ''
     : ''
@@ -769,18 +191,18 @@ export default function App() {
   return (
     <div
       className={styles.frame}
-      style={{
-        gridTemplateColumns: `${sidebarCollapsed ? SIDEBAR_COLLAPSED : sidebarW}px minmax(360px, 1fr) ${
-          showFiles ? `${filesW}px` : '0px'
-        }`,
-      }}
+      style={{ gridTemplateColumns }}
       data-dragging={dragging || undefined}
       data-animating={animating || undefined}
     >
-      <div className={styles.sidebarCol}>
+      {toast && !permission && <button className={styles.toast} role="alert" onClick={() => setToast('')}>{toast}</button>}
+      {(sidebarDrawer || filesDrawer) && <button className={styles.backdrop} aria-label="关闭面板" onClick={closeDrawers} />}
+      <div className={styles.sidebarCol} data-drawer={sidebarDrawer || undefined}>
         <Sidebar
           sessionsByWs={sessionsByWs}
           runningIds={runningIds}
+          statusById={statusById}
+          onError={notify}
           openWorkspace={openWs}
           openSessionId={openId}
           workspaces={workspaces}
@@ -789,17 +211,33 @@ export default function App() {
           onToggleCollapse={toggleSidebarCollapsed}
           onNewSession={newSession}
           onOpenSession={openWorkspaceSession}
-          onOpenSettings={() => setSettingsOpen(true)}
-          onAddWorkspace={addWorkspace}
-          onSwitchWorkspace={switchWorkspace}
-          onSessionsChanged={handleSessionsChanged}
+          onOpenSettings={openSettings}
+          onAddWorkspace={path => { closeDrawers(); void addWorkspace(path) }}
+          onSwitchWorkspace={openWorkspaceSession}
+          onSessionsChanged={chat.changed}
         />
       </div>
-      <div className={styles.mainColumn}>
+      <div className={styles.mainColumn} data-empty={isEmpty || undefined}>
         <div className={styles.mainHeader}>
-          <span className={styles.mainTitle}>{activeBaseName || 'ArchCode'}</span>
+          {mobile && <button className={styles.iconBtn} aria-label="工作区" onClick={toggleSidebarCollapsed}><PanelLeft size={18} /></button>}
+          <Folder size={16} aria-hidden />
+          <span className={styles.mainTitle} title={openWs}>{activeBaseName || 'ArchCode'}</span>
+          <ChevronRight size={14} aria-hidden />
+          <span className={styles.crumb}>{isEmpty ? '新对话' : title || '当前对话'}</span>
           <span className={styles.headerSpring} />
-          <TaskMonitor sessionId={openId ?? ''} />
+          {running && <span className={styles.busy} role="status">{permission ? '等待确认' : '执行中'}</span>}
+          {(chat.offline || session?.reconnecting) && <span role="status" className={styles.connection}>
+            {chat.offline ? '服务离线，正在重试' : '正在重连'}
+          </span>}
+          <button className={styles.paletteBtn} onClick={() => showPalette()} aria-label="命令面板" title="搜索命令、会话和文件">
+            <Search size={15} /><span>搜索</span><kbd>{navigator.platform.includes('Mac') ? '⌘ K' : 'Ctrl K'}</kbd>
+          </button>
+          <button ref={overviewTrigger} className={styles.iconBtn} data-on={overviewVisible || undefined}
+            disabled={!openWs} aria-expanded={overviewVisible} aria-label="会话概览" title="会话概览"
+            onClick={() => overviewVisible ? dismissOverview() : showOverview()}>
+            <ListTree size={18}/>
+            {activity.running > 0 && <span className={styles.agentCount}>{activity.running}</span>}
+          </button>
           <button
             className={styles.iconBtn}
             onClick={toggleFiles}
@@ -807,18 +245,13 @@ export default function App() {
             data-on={showFiles || undefined}
             title={!openWs ? '先添加工作区' : showFiles ? '收起文件面板' : '打开文件面板'}
           >
-            <svg width={16} height={16} viewBox="0 0 16 16" fill="none" aria-hidden>
-              <rect x="2" y="2.5" width="12" height="11" rx="1.5" stroke="currentColor" strokeWidth="1.2" />
-              <path d="M10 2.5v11" stroke="currentColor" strokeWidth="1.2" />
-            </svg>
+            <PanelRight size={18} />
           </button>
         </div>
         <div className={styles.scroll} ref={scrollRef} onScroll={onScroll} id="chat-scroll">
-          {isEmpty ? (
-            <Hero project={activeWorkspace} />
-          ) : (
+          {session && !isEmpty && (
             <div className="contentColumn">
-              <ChatItems items={items} runStart={runStartRef.current} />
+              <ChatItems running={running} key={session.key} items={items} runStart={session.runStart} workspace={openWs} onOpenFile={openFile} />
             </div>
           )}
         </div>
@@ -828,45 +261,113 @@ export default function App() {
           </button>
         )}
         <div className={styles.composerSeat}>
-          <div className={styles.composerStack}>
-            <TodoPanel todos={todos} />
-            <Composer
+          <div className={styles.composerStack} ref={stack}>
+            {isEmpty && <div className={styles.intro}>
+              <svg width="46" height="46" viewBox="0 0 26 26" fill="none" aria-hidden>
+                <path fill="currentColor" d="M2 23V13a11 11 0 0 1 22 0v10h-5V13a6 6 0 0 0-12 0v10z" />
+                <path fill="var(--ac-brand-ink)" d="M10 23V13a3 3 0 0 1 6 0v10z" />
+              </svg>
+              <h1>{openWs ? '想在这个项目里做什么？' : '打开项目，开始编程'}</h1>
+            </div>}
+            <TodoPanel onPlan={() => showOverview('plan')} todos={session?.todos ?? []} />
+            {session?.retry && <div className={styles.retry}>
+              <span>发送失败 · {session.retry.text}</span>
+              <button onClick={() => chat.submit(session, session.retry)}>重试</button>
+              <button onClick={() => {
+                session.editRetry()
+                chat.update()
+              }}>编辑</button>
+            </div>}
+            {!session ? <button className={styles.pick} onClick={async () => {
+              try {
+                const { path } = await api.pickDirectory()
+                if (path) await addWorkspace(path)
+              } catch (e) { notify(String(e)) }
+            }}><FolderOpen size={17} />打开工作区</button> : <Composer
               running={running}
-              disabled={!activeWorkspace}
+              key={session?.key}
+              disabled={!session || session.loading}
+              draft={session?.draft ?? ''}
+              onContext={() => showOverview('context')}
+              onDraftChange={(value, path) => {
+                session.setDraft(value, path)
+                chat.update()
+              }}
+              onError={notify}
+              reloadVersion={reloadVersion}
               workspace={openWs}
-              usage={usage}
-              context={context}
-              permissionMode={perm.mode}
-              planMode={perm.planMode}
+              usage={session?.usage}
+              context={session?.context}
+              permissionMode={session?.perm.mode ?? 'default'}
+              planMode={session?.perm.planMode ?? false}
               modelName={modelName}
               providers={providers}
-              onSend={send}
-              onAbort={abort}
+              onSend={text => {
+                const accepted = chat.send(session, text)
+                if (accepted && isEmpty) firstSend.current = stack.current?.querySelector('textarea')?.getBoundingClientRect().top ?? null
+                return accepted
+              }}
+              onAbort={() => {
+                if (session?.runId) api.abort(session.id, session.runId).catch(e => notify(String(e)))
+              }}
               onNewSession={newSession}
               onModeChange={async (mode) => {
-                const sid = openRef.current?.id
-                if (!sid) return
-                await api.setPermissionMode(sid, mode)
-                await refreshMeta()
+                if (!session) return
+                try {
+                  await api.setPermissionMode(session.id, mode)
+                  await chat.metadata(session)
+                } catch (e) {
+                  notify(String(e))
+                }
               }}
               sessionId={openId ?? ''}
-              sessionModel={sessionModel}
-              onSessionModelChange={(m) => setSessionModel(m)}
-              onOpenSettings={() => setSettingsOpen(true)}
-            />
+              sessionModel={session?.model ?? null}
+              onSessionModelChange={m => {
+                if (!session) return
+                session.metaVersion++
+                session.model = m
+                chat.update()
+              }}
+              onOpenSettings={openSettings}
+            />}
+            {isEmpty && session && <div className={styles.suggestions}>
+              {suggestions.map(({ icon: Icon, name, prompt }) => <button key={name}
+                disabled={session.loading} onClick={() => {
+                  session.draft = [session.draft, prompt].filter(Boolean).join('\n')
+                  chat.update()
+                  stack.current?.querySelector('textarea')?.focus()
+                }}><Icon size={15} />{name}</button>)}
+            </div>}
           </div>
         </div>
-        <StatusBar model={modelName} running={running} />
       </div>
+      {overviewVisible && session && (
+        <>
+          {overlay && <button className={styles.backdrop} aria-label="关闭抽屉" onClick={dismissOverview}/>}
+          <aside ref={overviewPanel} className={styles.overview} tabIndex={-1} aria-label="会话详情"
+            data-docked={docked || undefined} data-drawer={overlay || undefined}>
+            <Suspense fallback={<div className={styles.loading}>正在读取会话…</div>}>
+              <SessionOverview key={session.key + '-' + overviewKey} initialPage={overview ?? 'summary'}
+                sessionId={session.id} workspace={openWs} items={items} todos={session.todos}
+                refreshVersion={chat.files[openWs]} context={session.context} usage={session.usage}
+                activity={activity} pinned={docked} canPin={!overlay} onPin={pinOverview} onClose={dismissOverview}
+                onFile={path => { setReturnToOverview(true); openFile(path) }}
+                onGit={() => { setReturnToOverview(true); openGit() }}
+                onChanges={() => { setReturnToOverview(true); openGit(true) }} />
+            </Suspense>
+          </aside>
+        </>
+      )}
       {showFiles && (
         <div className={styles.filesCol}>
-          <FilePanel workDir={openWs} />
+          <FilePanel onOverview={returnToOverview ? () => showOverview() : undefined} gitRequest={gitRequest} items={items} key={openWs} workDir={openWs} request={fileRequest}
+            refreshVersion={chat.files[openWs]} onClose={filesDrawer ? closeDrawers : undefined} />
         </div>
       )}
-      {!sidebarCollapsed && (
+      {!sidebarCollapsed && !sidebarDrawer && (
         <DragHandle left={`${sidebarW}px`} onStart={onSidebarStart} onDrag={onSidebarDrag} onEnd={onDragEnd} />
       )}
-      {showFiles && (
+      {(docked || (showFiles && !filesDrawer)) && (
         <DragHandle
           left={`calc(100% - ${filesW}px)`}
           onStart={onFilesStart}
@@ -874,20 +375,33 @@ export default function App() {
           onEnd={onDragEnd}
         />
       )}
-      {permission && <PermissionDialog permission={permission} onAnswer={answerPermission} />}
+      {permission && <Suspense fallback={<div className={styles.toast} role="status">正在加载权限请求…</div>}><PermissionDialog key={permission.requestId} permission={permission} notification={toast} submitting={session.submitting}
+        onAnswer={body => chat.answer(session, permission.requestId, body)} /></Suspense>}
+      {palette !== null && !permission && (
+        <Suspense fallback={<div className={styles.toast} role="status">正在加载命令面板…</div>}>
+          <CommandPalette onOverview={showOverview} initialQuery={palette} onClose={() => setPalette(null)}
+            workspace={openWs} workspaces={workspaces} sessions={sessionsByWs}
+            onSession={openWorkspaceSession} onFile={openFile} onGit={openGit}
+            onNew={newSession} onSidebar={toggleSidebarCollapsed} onSettings={openSettingsPage} />
+        </Suspense>
+      )}
       {settingsOpen && (
-        <SettingsPanel
-          onClose={() => setSettingsOpen(false)}
-          workspace={activeWorkspace}
-          sessionId={openId}
-        />
+        <Suspense fallback={<div className={styles.toast} role="status">正在加载设置…</div>}>
+          <SettingsPanel initialSection={section}
+            key={openWs}
+            onReload={reload}
+            onClose={() => { setSettingsOpen(false); reload() }}
+            workspace={activeWorkspace}
+            sessionId={openId}
+          />
+        </Suspense>
       )}
     </div>
   )
 }
 
 /** 列宽拖拽手柄:跨在列边界上的浮层,鼠标事件 + rAF 节流(设计 §11.3)。
- *  用 window 级 mousemove/mouseup 兜底,避免 pywebview/WebView2 对 pointer capture 支持不佳导致拖不动。 */
+ *  在 window 上跟踪鼠标，拖出分隔条后仍可调整宽度。 */
 function DragHandle(props: {
   left: string
   onStart: () => void
@@ -963,41 +477,5 @@ function DragHandle(props: {
       data-dragging={active || undefined}
       onMouseDown={onMouseDown}
     />
-  )
-}
-
-/** Hero 态(新对话):居中 logo + 标题 + 工作区 chip(§10.2)。 */
-function Hero({ project }: { project: string }) {
-  const projectName = project ? project.split(/[\\/]/).filter(Boolean).pop() : ''
-  return (
-    <div className={styles.hero}>
-      <div className={styles.heroStack}>
-        <div className={styles.heroHeadline}>
-          <svg width={30} height={30} viewBox="0 0 24 24" fill="none" aria-hidden>
-            <rect x="2" y="2" width="20" height="20" rx="6" fill="var(--ac-label-primary)" />
-            <path
-              d="M8 9.5 L11.5 12 L8 14.5 M13 15 H16.5"
-              stroke="var(--ac-bg-base)"
-              strokeWidth="1.8"
-              strokeLinecap="round"
-              fill="none"
-            />
-          </svg>
-          <span>ArchCode</span>
-        </div>
-        {projectName && (
-          <div className={styles.heroChip} title={project}>
-            <svg width={14} height={14} viewBox="0 0 16 16" fill="none" aria-hidden>
-              <path
-                d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 2h4.5A1.5 1.5 0 0 1 14 6.5v5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7z"
-                stroke="currentColor"
-                strokeWidth="1.2"
-              />
-            </svg>
-            <span>{projectName}</span>
-          </div>
-        )}
-      </div>
-    </div>
   )
 }

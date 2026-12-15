@@ -33,6 +33,15 @@ class LLMError(Exception):
     pass
 
 
+def _status_error(error) -> LLMError:
+    message = str(error.message)
+    # Some gateways echo the entire request, including system prompts and memory.
+    if error.status_code == 400 and "message content cannot be empty" in message.lower():
+        message = "message content cannot be empty（模型服务拒绝了空消息）"
+    logger.warning("llm api error: HTTP %s", error.status_code)
+    return LLMError(f"API error ({error.status_code}): {message}")
+
+
 class AuthenticationError(LLMError):
     pass
 
@@ -260,8 +269,7 @@ class AnthropicClient(LLMClient):
             logger.warning("llm network error: %s", e)
             raise NetworkError(f"Network error: {e}") from e
         except _anthropic.APIStatusError as e:
-            logger.warning("llm api error: %s", e)
-            raise LLMError(f"API error ({e.status_code}): {e.message}") from e
+            raise _status_error(e) from None
 
 
 class OpenAIClient(LLMClient):
@@ -410,8 +418,7 @@ class OpenAIClient(LLMClient):
             logger.warning("llm network error: %s", e)
             raise NetworkError(f"Network error: {e}") from e
         except _openai.APIStatusError as e:
-            logger.warning("llm api error: %s", e)
-            raise LLMError(f"API error ({e.status_code}): {e.message}") from e
+            raise _status_error(e) from None
 
 
 class OpenAICompatClient(LLMClient):
@@ -603,8 +610,7 @@ class OpenAICompatClient(LLMClient):
             logger.warning("llm network error: %s", e)
             raise NetworkError(f"Network error: {e}") from e
         except _openai.APIStatusError as e:
-            logger.warning("llm api error: %s", e)
-            raise LLMError(f"API error ({e.status_code}): {e.message}") from e
+            raise _status_error(e) from None
 
 
 def create_client(config: ProviderConfig) -> LLMClient:

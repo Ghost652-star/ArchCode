@@ -71,6 +71,7 @@ class ProgressRecorder:
 
     def __init__(self) -> None:
         self.info = ProgressInfo()
+        self.bg = None
 
     def bind_task(self, bg: "BackgroundTask") -> None:
         """把 BackgroundTask.progress 换成 recorder 持有的实例(保留已有累计)。"""
@@ -79,10 +80,23 @@ class ProgressRecorder:
         self.info.output_tokens = bg.progress.output_tokens or self.info.output_tokens
         self.info.last_activity = self.info.last_activity or bg.progress.last_activity
         bg.progress = self.info
+        self.bg = bg
 
-    def record_tool(self, tool_name: str, args: dict[str, Any] | None) -> None:
+    def record_tool(self, tool_name: str, args: dict[str, Any] | None, tool_id: str = "") -> None:
         self.info.tool_call_count += 1
         self.info.last_activity = describe_tool_call(tool_name, args)
+
+        if self.bg and self.bg.activity:
+            label = self.info.last_activity if tool_name in ("ReadFile", "WriteFile", "EditFile") else tool_name
+            self.bg.activity.step(self.bg.id, id=tool_id, label=label[:160], status="running")
+
+    def finish_tool(self, tool_id, failed, elapsed, tc=None, work_dir=None):
+        if not self.bg or not self.bg.activity:
+            return
+        store = self.bg.activity
+        if not failed and tc is not None and tc.tool_name in ("ReadFile", "WriteFile", "EditFile"):
+            store.tool_file(tc.tool_name, (tc.arguments or {}).get("file_path"), work_dir)
+        store.step(self.bg.id, id=tool_id, status="failed" if failed else "completed", elapsed=elapsed)
 
     def record_usage(self, input_tokens: int, output_tokens: int) -> None:
         """累计制:agent 每轮把自身累计总量传入(非增量)。"""
@@ -104,17 +118,42 @@ class BackgroundTask:
     end_time: float | None = None
     cancel: Callable[[], None] | None = None  # 延后的 ESC / 超时转换使用(§8.1/8.3)
     progress: ProgressInfo = field(default_factory=ProgressInfo)
+    activity: Any = field(default=None, repr=False)
 
 
 class TaskManager:
     """全部后台任务的生命周期管理(§8.2)。launch 是核心入口。"""
 
     def __init__(self) -> None:
+        self.activity = None
         self._tasks: dict[str, BackgroundTask] = {}
         self._notify_queue: asyncio.Queue[str] = asyncio.Queue()
         self._async_tasks: dict[str, asyncio.Task[None]] = {}
 
-    def launch(self, agent: Any, task: str, name: str = "") -> str:
+    async def observe_foreground(self, runner, task: str, name: str, role: str):
+        if not self.activity:
+            return await runner.run_to_completion(task)
+        bg = BackgroundTask(id=uuid.uuid4().hex[:8], name=name, task=task, agent=runner)
+        recorder = ProgressRecorder()
+        recorder.bind_task(bg)
+        runner.agent._progress_recorder = recorder
+        self.activity.start(bg, role)
+        try:
+            with task_scope(bg.id):
+                bg.result = await runner.run_to_completion(task)
+            bg.status = "completed"
+            return bg.result
+        except asyncio.CancelledError:
+            bg.status = "cancelled"
+            raise
+        except Exception as exc:
+            bg.status, bg.result = "failed", str(exc)
+            raise
+        finally:
+            bg.end_time = time.monotonic()
+            bg.activity.finish(bg)
+
+    def launch(self, agent: Any, task: str, name: str = "", *, role: str = "Agent") -> str:
         """登记并以后台协程启动一个任务;立即返回 task_id(§8.2)。
 
         `agent` 需提供 `async run_to_completion(task: str) -> str`
@@ -127,6 +166,25 @@ class TaskManager:
         async_task = asyncio.create_task(self._run_background(task_id))
         self._async_tasks[task_id] = async_task
         bg.cancel = async_task.cancel
+        if self.activity:
+            if isinstance(agent, SubAgentRunner) and not getattr(agent.agent, "_progress_recorder", None):
+                # Skill forks use a bare SubAgentRunner rather than AgentTool.
+                recorder = ProgressRecorder()
+                agent.agent._progress_recorder = recorder
+                recorder.bind_task(bg)
+            self.activity.start(bg, role)
+
+        # Cancellation before entering _run_background skips its finally block.
+        def before_start_cancelled(done):
+            if done.cancelled() and bg.end_time is None:
+                bg.status, bg.result = "cancelled", "Task was cancelled"
+                bg.end_time = time.monotonic()
+                self._async_tasks.pop(task_id, None)
+                if bg.activity:
+                    bg.activity.finish(bg)
+                self._notify_queue.put_nowait(task_id)
+
+        async_task.add_done_callback(before_start_cancelled)
         return task_id
 
     async def _run_background(self, task_id: str) -> None:
@@ -167,6 +225,8 @@ class TaskManager:
                         "bg task failed: id=%s name=%s error=%.200s",
                         task_id, bg.name, bg.result,
                     )
+                if bg.activity:
+                    bg.activity.finish(bg)
                 await self._notify_queue.put(task_id)  # 完成即通知,无论成败
 
     def drain_notifications(self) -> list[BackgroundTask]:
@@ -207,7 +267,7 @@ class SubAgentRunner:
     TaskManager 只依赖 `async run_to_completion(task) -> str`。
     inject_task=True(定义式):task 作为 user 消息注入空白对话(§3.4);
     inject_task=False(Fork / skill fork):任务已在对话末尾,传空串即可
-    (serializer 合并相邻 user 消息,无空消息问题)。
+    (Agent.run 跳过空输入，避免重复追加用户消息)。
     '''
 
     def __init__(self, agent: Any, conversation: Any, inject_task: bool) -> None:

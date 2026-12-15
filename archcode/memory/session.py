@@ -359,6 +359,8 @@ class SessionManager:
         return sorted(metas, key=lambda meta: meta.last_active_ms, reverse=True)
 
     def open(self, session_id: str) -> SessionRestore | None:
+        if session_id.lower().endswith(".activity") or Path(session_id).name != session_id:
+            return None
         path = self.sessions_dir / f"{session_id}.jsonl"
         if not path.exists():
             return None
@@ -523,10 +525,12 @@ class SessionManager:
         return True
 
     def delete(self, session_id: str) -> bool:
+        if session_id.lower().endswith(".activity") or Path(session_id).name != session_id:
+            return False
         path = self.sessions_dir / f"{session_id}.jsonl"
         meta_path = path.with_suffix(".meta")
         deleted = False
-        for candidate in (path, meta_path):
+        for candidate in (path, meta_path, path.with_suffix(".activity.jsonl")):
             if candidate.exists():
                 candidate.unlink()
                 deleted = True
@@ -554,6 +558,8 @@ class SessionManager:
         """
         removed = 0
         for jsonl in self.sessions_dir.glob("*.jsonl"):
+            if jsonl.name.endswith(".activity.jsonl"):
+                continue
             try:
                 if jsonl.stat().st_size > 0:
                     continue
@@ -561,6 +567,7 @@ class SessionManager:
                 continue
             meta = jsonl.with_suffix(".meta")
             try:
+                jsonl.with_suffix(".activity.jsonl").unlink(missing_ok=True)
                 jsonl.unlink()
                 meta.unlink(missing_ok=True)
                 removed += 1

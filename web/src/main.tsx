@@ -5,8 +5,9 @@ import ErrorBoundary from './components/ErrorBoundary'
 import './tokens.css'
 import './app.css'
 
-const theme = localStorage.getItem('ac-theme') ?? 'light'
-document.documentElement.dataset.theme = theme
+import { initAppearance } from './appearance'
+
+initAppearance()
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>

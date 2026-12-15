@@ -1,3 +1,4 @@
+import { ChevronRight, File, Folder, FolderOpen } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import type { FileEntry } from '../types'
@@ -23,25 +24,38 @@ export default function FileTree({ workDir, showBrowsingHint, onOpenFile, refres
   const [levels, setLevels] = useState<Record<string, LevelState>>({})
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const expandedRef = useRef(expanded)
+  const requests = useRef(new Map<string, AbortController>())
 
   const fetchLevel = useCallback(async (rel: string, keep: boolean) => {
+    requests.current.get(rel)?.abort()
+    const controller = new AbortController()
+    requests.current.set(rel, controller)
     setLevels((prev) => ({
       ...prev,
       [rel]: keep && prev[rel]?.status === 'ready' ? prev[rel] : { status: 'loading' },
     }))
     try {
-      const listing = await api.listFiles(workDir, rel)
+      const listing = await api.listFiles(workDir, rel, controller.signal)
+      if (controller.signal.aborted) return
       setLevels((prev) => ({
         ...prev,
         [rel]: { status: 'ready', entries: listing.entries, truncated: listing.truncated },
       }))
     } catch (e) {
+      if (controller.signal.aborted) return
       setLevels((prev) => ({
         ...prev,
         [rel]: { status: 'failed', message: e instanceof Error ? e.message : String(e) },
       }))
+    } finally {
+      if (requests.current.get(rel) === controller) requests.current.delete(rel)
     }
-  }, [])
+  }, [workDir])
+
+  useEffect(() => {
+    const pending = requests.current
+    return () => pending.forEach((request) => request.abort())
+  }, [workDir])
 
   // 挂载列根;refreshSignal 变化 → 重列根 + 所有已展开层(读取期间保留旧条目)
   useEffect(() => {
@@ -86,20 +100,12 @@ export default function FileTree({ workDir, showBrowsingHint, onOpenFile, refres
                 <button
                   className={styles.row}
                   style={{ paddingLeft: 10 + depth * 18 }}
+                  aria-expanded={isOpen}
                   onClick={() => toggleDir(childRel)}
                   title={childRel}
                 >
-                  <svg
-                    className={`${styles.chevron} ${isOpen ? styles.chevronOpen : ''}`}
-                    width={12}
-                    height={12}
-                    viewBox="0 0 16 16"
-                    fill="none"
-                    aria-hidden
-                  >
-                    <path d="M6 4l4 4-4 4" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
-                  </svg>
-                  <FolderIcon />
+                  <ChevronRight size={12} className={styles.chevron} />
+                  {isOpen ? <FolderOpen size={15} className={styles.icon} /> : <Folder size={15} className={styles.icon} />}
                   <span className={styles.name}>{e.name}</span>
                 </button>
                 {isOpen && renderLevel(childRel, depth + 1)}
@@ -117,7 +123,7 @@ export default function FileTree({ workDir, showBrowsingHint, onOpenFile, refres
               title={childRel}
             >
               <span className={styles.chevronSpacer} />
-              <FileIcon dimmed={dimmed} />
+              <File size={15} className={styles.icon} />
               <span className={styles.name}>{e.name}</span>
               {typeof e.size === 'number' && e.size >= 1024 && (
                 <span className={styles.size}>{Math.round(e.size / 1024)}K</span>
@@ -142,31 +148,5 @@ export default function FileTree({ workDir, showBrowsingHint, onOpenFile, refres
       <div className={styles.rootPath} title={workDir}>{workDir}</div>
       <div className={styles.tree}>{renderLevel('', 0)}</div>
     </div>
-  )
-}
-
-function FolderIcon() {
-  return (
-    <svg width={15} height={15} viewBox="0 0 16 16" fill="none" aria-hidden className={styles.icon}>
-      <path
-        d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 2h4.5A1.5 1.5 0 0 1 14 6.5v5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7z"
-        stroke="currentColor"
-        strokeWidth="1.2"
-      />
-    </svg>
-  )
-}
-
-function FileIcon({ dimmed }: { dimmed: boolean }) {
-  return (
-    <svg width={15} height={15} viewBox="0 0 16 16" fill="none" aria-hidden className={styles.icon} data-dimmed={dimmed || undefined}>
-      <path
-        d="M4 2.5h5L12.5 6v7a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-9.5a1 1 0 0 1 1-1z"
-        stroke="currentColor"
-        strokeWidth="1.2"
-        strokeLinejoin="round"
-      />
-      <path d="M9 2.5V6h3.5" stroke="currentColor" strokeWidth="1.2" strokeLinejoin="round" />
-    </svg>
   )
 }

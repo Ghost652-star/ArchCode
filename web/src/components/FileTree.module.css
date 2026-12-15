@@ -32,7 +32,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 4px 4px 8px;
+  padding: 8px;
   line-height: 1.5;
 }
 
@@ -69,7 +69,8 @@
   transition: transform var(--ac-dur-fast) var(--ac-ease);
 }
 
-.chevronOpen {
+.row[aria-expanded='true'] .icon { color: var(--ac-brand-ink); }
+.row[aria-expanded='true'] .chevron {
   transform: rotate(90deg);
 }
 

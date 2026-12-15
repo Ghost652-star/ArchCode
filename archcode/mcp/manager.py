@@ -32,6 +32,22 @@ class MCPManager:
     def __init__(self) -> None:
         self._configs: dict[str, object] = {}
         self._clients: dict[str, MCPClient] = {}
+        self._counts: dict[str, int] = {}
+        self._failed: set[str] = set()
+
+    def status(self) -> list[dict]:
+        """Snapshot only. Never start a server or query the transport here."""
+        rows = []
+        for name in self._configs:
+            client = self._clients.get(name)
+            state = "idle"
+            if name in self._failed or (client and not client.is_alive):
+                state = "failed"
+            elif client and name in self._counts:
+                state = "connected"
+            rows.append({"name": name, "status": state,
+                         "tools": self._counts.get(name, 0) if state == "connected" else 0})
+        return rows
 
     def load_configs(self, configs: list) -> None:
         """按 name 缓存 MCPServerConfig 列表。"""
@@ -69,8 +85,11 @@ class MCPManager:
                 self._clients[name] = client
 
                 tools = await client.list_tools()
+                self._counts[name] = len(tools)
+                self._failed.discard(name)
                 successes.append((name, len(tools)))
             except Exception as e:
+                self._failed.add(name)
                 msg = f"MCP server '{name}': {e}"
                 logger.warning(msg)
                 errors.append(msg)
@@ -92,6 +111,8 @@ class MCPManager:
                 continue
             try:
                 tools = await client.list_tools()
+                self._counts[name] = len(tools)
+                self._failed.discard(name)
                 existing = {t.name for t in registry.list_tools()}
                 for tool_def in tools:
                     wrapper = MCPToolWrapper(name, tool_def, client)
@@ -108,6 +129,7 @@ class MCPManager:
                         continue
                     registry.register(wrapper, owner=f"mcp:{name}")
             except Exception as e:
+                self._failed.add(name)
                 logger.warning("MCP server '%s' 注册工具失败: %s", name, e)
 
     async def shutdown(self) -> None:
@@ -119,3 +141,5 @@ class MCPManager:
             except Exception:
                 logger.debug("Error closing MCP server '%s'", name, exc_info=True)
         self._clients.clear()
+        self._counts.clear()
+        self._failed.clear()

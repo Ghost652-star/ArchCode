@@ -4,7 +4,7 @@
   flex: none;
   width: 100%; /* 宽度由外壳 grid 轨道决定(App 三栏) */
   height: 100%;
-  border-right: 0.5px solid var(--ac-border-l2);
+  border-right: 1px solid var(--ac-border-l1);
   background: var(--ac-bg-sidebar);
   min-height: 0;
 }
@@ -18,7 +18,7 @@
   flex: none;
   width: 56px;
   padding: 10px 4px;
-  border-right: 0.5px solid var(--ac-border-l2);
+  border-right: 1px solid var(--ac-border-l1);
   background: var(--ac-bg-sidebar);
   height: 100%;
 }
@@ -31,14 +31,17 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 10px 10px 4px 14px;
+  padding: 10px 14px 16px 18px;
 }
 
 .brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
   font-family: var(--ac-font-display);
   font-weight: 600;
-  font-size: 15px;
-  letter-spacing: -0.01em;
+  font-size: 17px;
+  letter-spacing: -0.035em;
   color: var(--ac-label-primary);
 }
 
@@ -65,12 +68,22 @@
   transform: scale(0.94);
 }
 
+.shortcuts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 12px 10px;
+}
+.shortcuts .iconBtn {
+  width: var(--ac-control-lg);
+  height: var(--ac-control-lg);
+}
 .newBtn {
+  flex: 1;
   display: flex;
   align-items: center;
   gap: 7px;
   height: var(--ac-control-lg);
-  margin: 2px 12px 8px;
   padding: 0 12px;
   border-radius: var(--ac-radius-lg);
   border: 0.5px solid var(--ac-border-l2);
@@ -111,13 +124,6 @@
   background: var(--ac-bg-panel);
 }
 
-.list {
-  flex: 1;
-  min-height: 0;
-  overflow-y: auto;
-  padding: 0 6px;
-}
-
 .groupLabel {
   padding: 6px 8px 4px;
   font-size: 11px;
@@ -131,13 +137,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 6px 12px 2px;
-}
-
-.wsHeaderActions {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
+  padding: 10px 14px 4px 20px;
 }
 
 .iconBtn[data-on] {
@@ -153,7 +153,7 @@
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 0 6px 8px;
+  padding: 0 10px 8px;
 }
 
 /* 空态:不摆一张“空卡片”,用轻量引导把动作留在原地 */
@@ -215,11 +215,11 @@
 .wsRow {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   width: 100%;
   height: var(--ac-row-md);
   margin-top: 4px;
-  padding: 0 8px;
+  padding: 0 5px;
   border-radius: var(--ac-radius-md);
   text-align: left;
   color: var(--ac-label-primary);
@@ -233,17 +233,18 @@
 }
 
 .wsActive {
-  background: var(--ac-brand-soft);
-  box-shadow: inset 2px 0 0 var(--ac-brand-400);
+  background: var(--ac-bg-active);
 }
-
+.wsActive .wsNameBtn svg {
+  color: var(--ac-brand-ink);
+}
 .wsName {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 14px;
+  font-size: 13px;
   font-weight: 600;
 }
 
@@ -252,7 +253,7 @@
   width: 6px;
   height: 6px;
   border-radius: var(--ac-radius-pill);
-  background: var(--ac-state-success);
+  background: var(--ac-brand-ink);
 }
 
 .sessionList {
@@ -260,7 +261,7 @@
   flex-direction: column;
   gap: 2px;
   margin-top: 2px;
-  padding-left: 16px;
+  padding-left: 19px;
   padding-bottom: 8px;
 }
 
@@ -357,7 +358,7 @@
   width: 6px;
   height: 6px;
   border-radius: 3px;
-  background: var(--ac-border-l3);
+  background: transparent;
 }
 
 /* 运行中:6px 静点 → 10px 转圈(谁在跑一目了然,完成即恢复静点) */
@@ -371,6 +372,24 @@
   animation: sessionSpin 0.8s linear infinite;
 }
 
+.sessionDot[data-state='waiting'], .sessionTime[data-state='waiting'] {
+  color: var(--ac-state-warn);
+}
+
+.sessionDot[data-state='unread'], .sessionTime[data-state='unread'] {
+  color: var(--ac-state-brand);
+}
+
+.sessionDot[data-state='failed'], .sessionTime[data-state='failed'] {
+  color: var(--ac-state-error);
+}
+
+.sessionDot[data-state] {
+  animation: none;
+  background: currentColor;
+  border: none;
+}
+
 @keyframes sessionSpin {
   to {
     transform: rotate(360deg);
@@ -382,10 +401,12 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 14px;
+  font-size: 13px;
   line-height: 20px;
-  color: var(--ac-label-primary);
+  color: var(--ac-label-secondary);
 }
+
+.sessionRow[data-current] .sessionTitle, .sessionRow:hover .sessionTitle { color: var(--ac-label-primary); }
 
 /* ── 会话内容匹配(搜索下拉结果)────────────────────────── */
 .contentResults {
@@ -424,46 +445,61 @@
   flex: none;
   padding: 0 10px 0 6px;
   font-size: var(--ac-font-size-caption);
-  color: var(--ac-label-dimmed);
+  color: var(--ac-label-caption);
 }
 
-.rowActions {
-  display: none;
+.actions {
+  position: relative;
   flex: none;
-  gap: 2px;
-  padding-left: 4px;
+  opacity: 0;
 }
-
-.sessionRow:hover .rowActions {
-  display: inline-flex;
-}
-
-.sessionRow:hover .sessionTime {
-  display: none;
-}
-
-.rowAction {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
+.actions summary {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
   border-radius: var(--ac-radius-sm);
-  font-size: 12px;
   color: var(--ac-label-tertiary);
-  transition: background var(--ac-dur-fast) var(--ac-ease-out),
-    color var(--ac-dur-fast) var(--ac-ease-out);
+  list-style: none;
+  cursor: pointer;
 }
+.actions summary::-webkit-details-marker { display: none; }
+.actions summary:hover, .actions[open] summary { background: var(--ac-bg-hover); }
+.wsRow:hover .actions, .sessionRow:hover .actions, .actions:focus-within, .actions[open] { opacity: 1; }
+.sessionRow .actions { margin-right: 4px; }
+.sessionRow { position: relative; }
+.sessionRow .actions { position: absolute; right: 0; }
+.sessionRow:is(:hover, :focus-within, :has(.actions[open])) .sessionTime { visibility: hidden; min-width: 34px; }
 
-.rowAction:hover {
-  background: var(--ac-border-l2);
-  color: var(--ac-label-primary);
+.menu {
+  position: absolute;
+  top: calc(100% + 3px);
+  right: 0;
+  z-index: 5;
+  padding: 4px;
+  min-width: 134px;
+  border: 1px solid var(--ac-border-l2);
+  border-radius: var(--ac-radius-lg);
+  background: var(--ac-bg-menu);
+  box-shadow: var(--ac-shadow-2);
 }
-
-.rowAction:disabled {
-  opacity: 0.35;
+.menu button {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  padding: 8px;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 400;
+  border-radius: var(--ac-radius-md);
 }
-
+.sessionRow .menu button:last-child { color: var(--ac-state-error); }
+.menu button:disabled { opacity: .45; }
+.menu button:hover:not(:disabled) { background: var(--ac-bg-hover); }
+@media (hover: none) {
+  .actions { opacity: 1; }
+  .sessionRow .actions { position: relative; order: 1; }
+}
 .renameInput {
   flex: 1;
   min-width: 0;
@@ -503,16 +539,6 @@
   color: var(--ac-label-primary);
 }
 
-.workDir {
-  margin-top: 6px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--ac-font-size-caption);
-  color: var(--ac-label-caption);
-}
-
-/* ── 分组折叠箭头 + 组名按钮(侧栏全组展示版)────────────────── */
 .wsFold {
   flex: none;
   display: inline-flex;
@@ -537,7 +563,9 @@
   transform: rotate(90deg);
 }
 
+.wsFold svg { transition: transform var(--ac-dur-fast) var(--ac-ease-out); }
 .wsNameBtn {
+  gap: 9px;
   flex: 1;
   min-width: 0;
   display: flex;
@@ -578,4 +606,8 @@
 .addWsRow {
   display: flex;
   gap: 6px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sessionDot[data-running] { animation: none; }
 }

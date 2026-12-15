@@ -63,6 +63,9 @@ export interface QuestionOption {
 }
 
 export interface PermissionState {
+  category?: string
+  target?: string
+  command?: string
   requestId: string
   toolName: string
   reason: string

@@ -1,102 +1,112 @@
-import { useCallback, useState } from 'react'
+import { ArrowLeft, Files, FileDiff, GitBranch, RefreshCw, X } from 'lucide-react'
+import type { Item } from '../types'
+import DiffBlock, { extractDiff } from './DiffBlock'
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
 import FileTree from './FileTree'
 import FilePreview from './FilePreview'
 import styles from './FilePanel.module.css'
 
+const GitPanel = lazy(() => import('./GitPanel'))
+
 interface Props {
+  onOverview?: () => void
+  gitRequest?: { workspace: string; changes?: boolean } | null
   /** 服务端绑定工作区(树根)。 */
   workDir: string
+  items?: Item[]
+  request?: { workspace: string; path: string } | null
+  refreshVersion?: number
+  onClose?: () => void
   showBrowsingHint?: boolean
 }
 
-type Tab = { kind: 'tree' } | { kind: 'file'; path: string }
-
 /** 右栏外壳:tab 条(固定"文件" + 可关文件 tab)+ 内容区(设计 §12.4)。 */
-export default function FilePanel({ workDir, showBrowsingHint }: Props) {
-  const [tabs, setTabs] = useState<Tab[]>([{ kind: 'tree' }])
-  const [active, setActive] = useState<string>('tree') // 'tree' | 文件相对路径
-  const [refreshSignal, setRefreshSignal] = useState(0)
+export default function FilePanel({ onOverview, workDir, items = [], showBrowsingHint = false, request, gitRequest, refreshVersion = 0, onClose }: Props) {
+  const storageKey = 'ac-file-tabs:' + workDir
+  const [initial] = useState(() => {
+    try {
+      const saved = JSON.parse(sessionStorage.getItem(storageKey) ?? '{}')
+      if (Array.isArray(saved.paths) && saved.paths.every((p: unknown) => typeof p === 'string')) {
+        return { paths: saved.paths as string[], active: saved.paths.includes(saved.active) ? saved.active as string : null }
+      }
+    } catch {
+      // Ignore stale or unavailable browser storage.
+    }
+    return { paths: [], active: null }
+  })
+  const [paths, setPaths] = useState(initial.paths)
+  const [active, setActive] = useState<string | null>(initial.active)
+  const [view, setView] = useState<'files' | 'changes' | 'git'>('files')
+  useEffect(() => {
+    if (gitRequest?.workspace === workDir) setView(gitRequest.changes ? 'changes' : 'git')
+  }, [gitRequest, workDir])
+  const [manualRefresh, setManualRefresh] = useState(0)
+  const refreshSignal = manualRefresh + refreshVersion
+
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(storageKey, JSON.stringify({ paths, active }))
+    } catch {
+      // Continue using in-memory tabs in private browsing.
+    }
+  }, [storageKey, paths, active])
 
   const openFile = useCallback((path: string) => {
-    setTabs((prev) => (prev.some((t) => t.kind === 'file' && t.path === path) ? prev : [...prev, { kind: 'file', path }]))
+    setPaths((prev) => prev.includes(path) ? prev : [...prev, path])
+    setView('files')
     setActive(path)
   }, [])
 
-  const closeTab = useCallback(
-    (path: string, e: React.MouseEvent) => {
-      e.stopPropagation()
-      setTabs((prev) => {
-        const next = prev.filter((t) => !(t.kind === 'file' && t.path === path))
-        return next
-      })
-      setActive((cur) => {
-        if (cur !== path) return cur
-        // 关掉当前 tab → 回到"文件"树(单窗格,关闭后不自动跳到邻位文件)
-        return 'tree'
-      })
-    },
-    [],
-  )
+  useEffect(() => {
+    if (request?.workspace === workDir) openFile(request.path)
+  }, [request, workDir, openFile])
 
-  const refresh = useCallback(() => setRefreshSignal((n) => n + 1), [])
+  function closeTab(path: string) {
+    setPaths((prev) => prev.filter((p) => p !== path))
+    if (active === path) setActive(null)
+  }
 
-  const activeFile = tabs.find(
-    (t): t is Extract<Tab, { kind: 'file' }> => t.kind === 'file' && t.path === active,
-  )
+  const refresh = useCallback(() => setManualRefresh((n) => n + 1), [])
 
   return (
     <div className={styles.root}>
       <div className={styles.strip}>
+        {onOverview && <button className={styles.iconBtn} title="返回会话概览" onClick={onOverview}><ArrowLeft size={16}/></button>}
         <button
-          className={`${styles.chip} ${active === 'tree' ? styles.chipActive : ''}`}
-          onClick={() => setActive('tree')}
+          className={styles.chip}
+          aria-pressed={view === 'files' && !active}
+          onClick={() => { setView('files'); setActive(null) }}
           title={workDir}
         >
-          <svg width={14} height={14} viewBox="0 0 16 16" fill="none" aria-hidden>
-            <path
-              d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 2h4.5A1.5 1.5 0 0 1 14 6.5v5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7z"
-              stroke="currentColor"
-              strokeWidth="1.2"
-            />
-          </svg>
-          <span>文件</span>
+          <Files size={15} />文件
         </button>
-        {tabs.map((t) =>
-          t.kind === 'file' ? (
-            <button
-              key={t.path}
-              className={`${styles.chip} ${active === t.path ? styles.chipActive : ''}`}
-              onClick={() => setActive(t.path)}
-              title={t.path}
-            >
-              <span className={styles.chipName}>{t.path.split('/').pop()}</span>
-              <span
-                className={styles.chipClose}
-                role="button"
-                aria-label="关闭"
-                onClick={(e) => closeTab(t.path, e)}
-              >
-                ×
-              </span>
-            </button>
-          ) : null,
-        )}
+        <button className={styles.chip} aria-pressed={view === 'changes'} onClick={() => setView('changes')}>
+          <FileDiff size={15} />变更
+        </button>
+        <button className={styles.chip} aria-pressed={view === 'git'} onClick={() => setView('git')}>
+          <GitBranch size={15} />Git
+        </button>
         <span className={styles.stripSpring} />
-        <button className={styles.iconBtn} onClick={refresh} title="刷新">
-          <svg width={15} height={15} viewBox="0 0 16 16" fill="none" aria-hidden>
-            <path
-              d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2.5v2.6h-2.6"
-              stroke="currentColor"
-              strokeWidth="1.3"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </button>
+        {view !== 'changes' && (
+          <button className={styles.iconBtn} onClick={refresh} title="刷新"><RefreshCw size={15} /></button>
+        )}
+        {onClose && <button className={styles.iconBtn} onClick={onClose} aria-label="关闭文件面板"><X size={16} /></button>}
       </div>
-      <div className={styles.body}>
-        {activeFile ? (
-          <FilePreview workspace={workDir} path={activeFile.path} refreshSignal={refreshSignal} />
+      {!!paths.length && (
+        <div className={styles.tabs}>
+          {paths.map((path) => (
+            <div key={path} className={styles.chip} data-active={view === 'files' && active === path || undefined}>
+              <button className={styles.chipName} onClick={() => openFile(path)} title={path}>
+                {path.split(/[\\/]/).pop()}
+              </button>
+              <button className={styles.chipClose} aria-label={'关闭 ' + path} onClick={() => closeTab(path)}><X size={13} /></button>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className={styles.body} hidden={view !== 'files'}>
+        {active ? (
+          <FilePreview key={active} workspace={workDir} path={active} refreshSignal={refreshSignal} />
         ) : (
           <FileTree
             workDir={workDir}
@@ -106,6 +116,51 @@ export default function FilePanel({ workDir, showBrowsingHint }: Props) {
           />
         )}
       </div>
+      {view === 'git' && (
+        <Suspense fallback={<div className={styles.empty}>正在加载 Git…</div>}>
+          <GitPanel workspace={workDir} version={refreshSignal} onOpen={openFile} />
+        </Suspense>
+      )}
+      {view === 'changes' && <SessionChanges items={items} />}
     </div>
+  )
+}
+
+function SessionChanges({ items }: { items: Item[] }) {
+  const edits = items.flatMap(item => {
+    if (item.kind !== 'tool' || item.running || item.isError) return []
+    if (item.toolName !== 'WriteFile' && item.toolName !== 'EditFile') return []
+    const { diff } = extractDiff(item.output)
+    if (!diff) return []
+    const path = item.args.file_path ?? item.args.path
+    return [{ id: item.toolId, path: typeof path === 'string' ? path : item.toolName, diff }]
+  }).reverse()
+  return (
+    <div className={styles.changes}>
+      {!edits.length ? (
+        <div className={styles.empty}>
+          <FileDiff size={24} />
+          <strong>本次会话暂无文件差异</strong>
+          写入或编辑工具返回的差异会显示在这里。
+        </div>
+      ) : (
+        <>
+          <div className={styles.caption}>本次会话 · {edits.length} 次修改 · 最新在前</div>
+          {edits.map(edit => (
+            <Change key={edit.id} path={edit.path} diff={edit.diff} />
+          ))}
+        </>
+      )}
+    </div>
+  )
+}
+
+function Change({ path, diff }: { path: string; diff: string }) {
+  const [open, setOpen] = useState(false)
+  return (
+    <details onToggle={e => setOpen(e.currentTarget.open)}>
+      <summary title={path}>{path}</summary>
+      {open && <DiffBlock diff={diff} />}
+    </details>
   )
 }

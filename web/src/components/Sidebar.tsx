@@ -1,3 +1,7 @@
+import {
+  ArrowDown, ArrowUp, ChevronRight, Ellipsis, Folder, FolderOpen, FolderPlus,
+  PanelLeftClose, PanelLeftOpen, Pencil, Pin, PinOff, Search, Settings, SquarePen, Trash2,
+} from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api'
 import type { SessionInfo } from '../types'
@@ -8,6 +12,8 @@ interface Props {
   sessionsByWs: Record<string, SessionInfo[]>
   /** 正在运行的会话 id(3s 轮询 /api/state,驱动会话行的转圈)。 */
   runningIds: string[]
+  statusById: Record<string, { waiting: boolean; unread: boolean; failed: boolean; queued: number }>
+  onError: (message: string) => void
   openWorkspace: string
   openSessionId: string | null
   workspaces: string[]
@@ -36,16 +42,65 @@ function relTime(ms?: number): string {
   const minute = 60_000
   const hour = 3_600_000
   const day = 86_400_000
+  if (diff < minute) return '刚刚'
   if (diff < hour) return `${Math.max(1, Math.floor(diff / minute))}分钟`
   if (diff < day) return `${Math.floor(diff / hour)}小时`
   if (diff < 30 * day) return `${Math.floor(diff / day)}天`
   return new Date(ms).toLocaleDateString()
 }
 
+function useSavedList(key: string) {
+  const [list, setList] = useState<string[]>(() => {
+    try {
+      const value = JSON.parse(localStorage.getItem(key) ?? '[]')
+      if (Array.isArray(value)) return value.filter((v) => typeof v === 'string')
+    } catch { /* 浏览器可能禁止存储 */ }
+    return []
+  })
+  useEffect(() => {
+    try { localStorage.setItem(key, JSON.stringify(list)) } catch { /* 保留内存状态 */ }
+  }, [key, list])
+  return [list, setList] as const
+}
+
+function Actions({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <details
+      className={styles.actions}
+      onToggle={e => {
+        if (e.currentTarget.open) e.currentTarget.lastElementChild?.scrollIntoView?.({ block: 'nearest' })
+      }}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.open = false
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.currentTarget.open = false
+          e.currentTarget.querySelector('summary')?.focus()
+          e.stopPropagation()
+        }
+      }}
+    >
+      <summary title={label} aria-label={label}><Ellipsis size={16} /></summary>
+      <div className={styles.menu} onClick={(e) => {
+        const details = e.currentTarget.closest('details')
+        if (details) {
+          details.open = false
+          details.querySelector('summary')?.focus()
+        }
+      }}>
+        {children}
+      </div>
+    </details>
+  )
+}
+
 /** 侧栏:工作区分组树,每组同时展示各自会话,可折叠;点击跨项目会话自动切换(§10.5/§10.9-4)。 */
 export default function Sidebar({
   sessionsByWs,
   runningIds,
+  statusById,
+  onError,
   openWorkspace,
   openSessionId,
   workspaces,
@@ -67,25 +122,21 @@ export default function Sidebar({
   const [renamingId, setRenamingId] = useState<string | null>(null)
   const [renameValue, setRenameValue] = useState('')
   const [contentResults, setContentResults] = useState<
-    Array<{ id: string; title: string; excerpt: string }>
+    Array<{ id: string; title: string; excerpt: string; workspace: string }>
   >([])
-  // 折叠的分组(持久化;默认全展开)
-  const [folded, setFolded] = useState<string[]>(() => {
-    try {
-      const raw = JSON.parse(localStorage.getItem('ac-ws-folded') ?? '[]')
-      return Array.isArray(raw) ? raw : []
-    } catch {
-      return []
-    }
-  })
-
-  const toggleFold = (ws: string) => {
-    setFolded((prev) => {
-      const next = prev.includes(ws) ? prev.filter((p) => p !== ws) : [...prev, ws]
-      localStorage.setItem('ac-ws-folded', JSON.stringify(next))
-      return next
-    })
+  const [folded, setFolded] = useSavedList('ac-ws-folded')
+  const [pinned, setPinned] = useSavedList('ac-session-pins')
+  const [order, setOrder] = useSavedList('ac-project-order')
+  const projects = [...new Set([...order.filter(ws => workspaces.includes(ws)), ...workspaces])]
+  const move = (index: number, delta: number) => {
+    const next = [...projects]
+    next.splice(index + delta, 0, ...next.splice(index, 1))
+    setOrder(next)
   }
+  const toggleFold = (ws: string) => {
+    setFolded(prev => prev.includes(ws) ? prev.filter(p => p !== ws) : [...prev, ws])
+  }
+  const pinnedSet = new Set(pinned)
 
   const runningSet = new Set(runningIds)
 
@@ -103,45 +154,52 @@ export default function Sidebar({
   // 内容搜索(≥2 字符触发,防抖 300ms):服务端扫会话 JSONL,返回首次命中摘要
   useEffect(() => {
     const q = query.trim()
-    if (q.length < 2) {
-      setContentResults([])
-      return
-    }
+    setContentResults([])
+    if (!activeWorkspace || q.length < 2) return
+    let cancelled = false
     const timer = setTimeout(() => {
       api
         .sessionsSearch(activeWorkspace, q)
-        .then((r) => setContentResults(r.results))
-        .catch(() => setContentResults([]))
+        .then(({ results }) => {
+          if (!cancelled) setContentResults(results.map((r) => ({ ...r, workspace: activeWorkspace })))
+        })
+        .catch((e) => {
+          if (!cancelled) onError(`搜索失败：${e.message}`)
+        })
     }, 300)
-    return () => clearTimeout(timer)
-  }, [query])
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [query, activeWorkspace, onError])
 
   const commitRename = useCallback(
-    async (id: string) => {
+    async (ws: string, id: string) => {
       const value = renameValue.trim()
       setRenamingId(null)
       if (!value) return
       try {
-        await api.renameSession(id, activeWorkspace, value)
+        await api.renameSession(id, ws, value)
         onSessionsChanged(null)
-      } catch {
-        /* 改名失败静默:列表下次刷新会显示原名 */
+      } catch (e) {
+        onError(`重命名失败：${e instanceof Error ? e.message : String(e)}`)
       }
     },
-    [renameValue, activeWorkspace, onSessionsChanged],
+    [renameValue, onError, onSessionsChanged],
   )
 
   const removeSession = useCallback(
-    async (s: SessionInfo) => {
+    async (ws: string, s: SessionInfo) => {
       if (!window.confirm(`删除会话 "${s.title || s.id.slice(0, 18)}"?`)) return
       try {
-        await api.deleteSession(s.id, activeWorkspace)
+        await api.deleteSession(s.id, ws)
+        setPinned(prev => prev.filter(id => id !== s.id))
         onSessionsChanged(s.id)
-      } catch {
-        /* 运行中删除被服务端 409 拒绝,静默 */
+      } catch (e) {
+        onError(`删除失败：${e instanceof Error ? e.message : String(e)}`)
       }
     },
-    [activeWorkspace, onSessionsChanged],
+    [onError, onSessionsChanged, setPinned],
   )
 
   // 折叠 = 56px 图标栏:展开入口常驻,不消失
@@ -149,14 +207,14 @@ export default function Sidebar({
     return (
       <div className={styles.collapsed}>
         <button className={styles.iconBtn} onClick={onToggleCollapse} title="展开侧栏">
-          »
+          <PanelLeftOpen size={18} />
+        </button>
+        <button className={styles.iconBtn} onClick={onNewSession} title="新对话">
+          <SquarePen size={18} />
         </button>
         <span className={styles.railSpring} />
-        <button className={styles.iconBtn} onClick={onNewSession} title="新对话">
-          +
-        </button>
         <button className={styles.iconBtn} onClick={onOpenSettings} title="设置">
-          ⚙
+          <Settings size={18} />
         </button>
       </div>
     )
@@ -165,40 +223,30 @@ export default function Sidebar({
   return (
     <div className={styles.root}>
       <div className={styles.header}>
-        <span className={styles.brand}>ArchCode</span>
+        <span className={styles.brand}>
+          <svg width="25" height="25" viewBox="0 0 26 26" fill="none" aria-hidden>
+            <path fill="currentColor" d="M2 23V13a11 11 0 0 1 22 0v10h-5V13a6 6 0 0 0-12 0v10z" />
+            <path fill="var(--ac-brand-ink)" d="M10 23V13a3 3 0 0 1 6 0v10z" />
+          </svg>
+          ArchCode
+        </span>
         <button className={styles.iconBtn} onClick={onToggleCollapse} title="折叠侧栏">
-          «
+          <PanelLeftClose size={17} />
         </button>
       </div>
-      <button className={styles.newBtn} onClick={onNewSession}>
-        + 新对话
-      </button>
-
-      <div className={styles.wsHeader}>
-        <span className={styles.groupLabel}>工作区</span>
-        <span className={styles.wsHeaderActions}>
-          <button
-            className={styles.iconBtn}
-            title="搜索会话"
-            data-on={searchOpen || undefined}
-            onClick={() => {
-              setSearchOpen((v) => !v)
-              setQuery('')
-            }}
-          >
-            <svg width={14} height={14} viewBox="0 0 16 16" fill="none" aria-hidden>
-              <circle cx="7" cy="7" r="4.2" stroke="currentColor" strokeWidth="1.3" />
-              <path d="M10.5 10.5L14 14" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
-            </svg>
-          </button>
-          <button
-            className={styles.iconBtn}
-            title="添加工作区"
-            onClick={() => setAdding((v) => !v)}
-          >
-            +
-          </button>
-        </span>
+      <div className={styles.shortcuts}>
+        <button className={styles.newBtn} onClick={onNewSession}>
+          <SquarePen size={16} /> 新对话
+        </button>
+        <button
+          className={styles.iconBtn}
+          title="搜索会话"
+          aria-expanded={searchOpen}
+          data-on={searchOpen || undefined}
+          onClick={() => { setSearchOpen(!searchOpen); setQuery('') }}
+        >
+          <Search size={17} />
+        </button>
       </div>
 
       {searchOpen && (
@@ -218,6 +266,12 @@ export default function Sidebar({
         />
       )}
 
+      <div className={styles.wsHeader}>
+        <span className={styles.groupLabel}>工作区</span>
+        <button className={styles.iconBtn} title="添加工作区" aria-expanded={adding} onClick={() => setAdding(!adding)}>
+          <FolderPlus size={16} />
+        </button>
+      </div>
       {adding && (
         <div className={styles.addWs}>
           <button
@@ -233,13 +287,13 @@ export default function Sidebar({
                   setAdding(false)
                 }
               } catch (e) {
-                alert(e instanceof Error ? e.message : String(e))
+                onError(e instanceof Error ? e.message : String(e))
               } finally {
                 setPicking(false)
               }
             }}
           >
-            {picking ? '请在弹出的窗口中选择…' : '📂 选择文件夹…'}
+            {picking ? '请在弹出的窗口中选择…' : '选择文件夹…'}
           </button>
           <div className={styles.addWsRow}>
             <input
@@ -273,57 +327,51 @@ export default function Sidebar({
       )}
 
       <div className={styles.workspaceList}>
-        {workspaces.map((ws) => {
+        {projects.map((ws, index) => {
           const active = ws === activeWorkspace
           const isLive = ws === openWorkspace
-          const group = groupSessions(ws)
-          const foldedGroup = folded.includes(ws)
+          const group = groupSessions(ws).sort((a, b) => Number(pinnedSet.has(b.id)) - Number(pinnedSet.has(a.id)))
+          const foldedGroup = !query && folded.includes(ws)
           return (
             <div key={ws}>
               <div
                 className={`${styles.wsRow} ${active ? styles.wsActive : ''}`}
-                onClick={() => onSwitchWorkspace(ws)}
                 title={ws}
               >
                 <button
                   type="button"
                   className={styles.wsFold}
                   aria-label={foldedGroup ? '展开会话列表' : '折叠会话列表'}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    toggleFold(ws)
-                  }}
+                  aria-expanded={!foldedGroup}
+                  disabled={!!query}
+                  onClick={() => toggleFold(ws)}
                 >
-                  <svg
-                    width={10}
-                    height={10}
-                    viewBox="0 0 16 16"
-                    fill="none"
-                    aria-hidden
-                    data-open={!foldedGroup || undefined}
-                  >
-                    <path d="M6 3l5 5-5 5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-                  </svg>
+                  <ChevronRight size={13} data-open={!foldedGroup || undefined} />
                 </button>
-                <svg width={14} height={14} viewBox="0 0 16 16" fill="none" aria-hidden>
-                  <path
-                    d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 2h4.5A1.5 1.5 0 0 1 14 6.5v5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7z"
-                    stroke="currentColor"
-                    strokeWidth="1.2"
-                  />
-                </svg>
-                <button type="button" className={styles.wsNameBtn} onClick={() => onSwitchWorkspace(ws)}>
+                <button type="button" className={styles.wsNameBtn} onClick={() => onSwitchWorkspace(ws)} aria-pressed={active}>
+                  {active ? <FolderOpen size={16} /> : <Folder size={16} />}
                   <span className={styles.wsName}>{baseName(ws)}</span>
+                  {isLive && <span className={styles.wsLive} title="当前会话所在工作区" />}
                 </button>
-                {isLive && <span className={styles.wsLive}>●</span>}
+                {projects.length > 1 && (
+                  <Actions label={baseName(ws) + ' 工作区排序'}>
+                    <button disabled={!index} onClick={() => move(index, -1)}><ArrowUp size={14} />上移</button>
+                    <button disabled={index === projects.length - 1} onClick={() => move(index, 1)}><ArrowDown size={14} />下移</button>
+                  </Actions>
+                )}
               </div>
               {!foldedGroup && (
                 <div className={styles.sessionList}>
                   {group.length === 0 && (
-                    <div className={styles.empty}>暂无会话</div>
+                    <div className={styles.empty}>{query ? '无匹配会话' : '暂无会话'}</div>
                   )}
                   {group.map((s) => {
                     const renaming = renamingId === s.id
+                    const pinnedSession = pinnedSet.has(s.id)
+                    const status = statusById[s.id]
+                    const running = runningSet.has(s.id)
+                    const state = status?.waiting ? 'waiting' : status?.failed ? 'failed' : status?.unread ? 'unread' : undefined
+                    const label = state && { waiting: '待确认', failed: '失败', unread: '未读' }[state]
                     return (
                       <div
                         key={s.id}
@@ -336,10 +384,10 @@ export default function Sidebar({
                             value={renameValue}
                             onChange={(e) => setRenameValue(e.target.value)}
                             onKeyDown={(e) => {
-                              if (e.key === 'Enter') commitRename(s.id)
+                              if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur()
                               if (e.key === 'Escape') setRenamingId(null)
                             }}
-                            onBlur={() => commitRename(s.id)}
+                            onBlur={() => commitRename(ws, s.id)}
                             autoFocus
                           />
                         ) : (
@@ -347,40 +395,32 @@ export default function Sidebar({
                             <button
                               className={styles.sessionMain}
                               onClick={() => onOpenSession(ws, s.id)}
-                              title={s.id}
+                              title={s.title || s.id}
                             >
                               <span
                                 className={styles.sessionDot}
-                                data-running={runningSet.has(s.id) || undefined}
+                                data-running={running && !state || undefined}
+                                data-state={state}
                               />
+                              {pinnedSession && <Pin size={12} />}
                               <span className={styles.sessionTitle}>
                                 {s.title || s.id.slice(0, 18)}
                               </span>
                             </button>
-                            {(
-                              <span className={styles.rowActions}>
-                                <button
-                                  className={styles.rowAction}
-                                  title="重命名会话"
-                                  onClick={() => {
-                                    setRenamingId(s.id)
-                                    setRenameValue(s.title ?? '')
-                                  }}
-                                >
-                                  ✎
-                                </button>
-                                <button
-                                  className={styles.rowAction}
-                                  title={s.running ? '运行中,无法删除' : '删除会话'}
-                                  disabled={s.running}
-                                  onClick={() => removeSession(s)}
-                                >
-                                  ✕
-                                </button>
-                              </span>
-                            )}
-                            <span className={styles.sessionTime}>
-                              {relTime(s.last_active_ms)}
+                            <Actions label={(s.title || s.id) + ' 会话操作'}>
+                              <button onClick={() => setPinned(prev => pinnedSession ? prev.filter(id => id !== s.id) : [...prev, s.id])}>
+                                {pinnedSession ? <PinOff size={14} /> : <Pin size={14} />}
+                                {pinnedSession ? '取消置顶' : '置顶会话'}
+                              </button>
+                              <button onClick={() => { setRenamingId(s.id); setRenameValue(s.title ?? '') }}>
+                                <Pencil size={14} />重命名会话
+                              </button>
+                              <button title={running ? '运行中，无法删除' : '删除会话'} disabled={running} onClick={() => removeSession(ws, s)}>
+                                <Trash2 size={14} />删除会话
+                              </button>
+                            </Actions>
+                            <span className={styles.sessionTime} data-state={state}>
+                              {label || (running ? '运行中' : status?.queued ? `排队 ${status.queued}` : relTime(s.last_active_ms))}
                             </span>
                           </>
                         )}
@@ -418,7 +458,7 @@ export default function Sidebar({
               <button
                 key={r.id}
                 className={styles.contentRow}
-                onClick={() => onOpenSession(openWorkspace, r.id)}
+                onClick={() => onOpenSession(r.workspace, r.id)}
                 title={r.excerpt}
               >
                 <span className={styles.sessionTitle}>
@@ -433,7 +473,7 @@ export default function Sidebar({
 
       <div className={styles.foot}>
         <button className={styles.settingsBtn} onClick={onOpenSettings}>
-          ⚙ 设置
+          <Settings size={18} /> 设置
         </button>
       </div>
     </div>

@@ -172,3 +172,11 @@ input::placeholder {
     scroll-behavior: auto !important;
   }
 }
+
+:root[data-motion='reduced'] *,
+:root[data-motion='reduced'] *::before,
+:root[data-motion='reduced'] *::after {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}

@@ -1,19 +1,22 @@
-import { useCallback, useEffect, useState } from 'react'
-import { api } from '../api'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
+import { Bot, Cable, Check, ChevronRight, Cpu, Palette, Puzzle, RefreshCw, ShieldCheck, Workflow, X } from 'lucide-react'
+import { accents, codeFonts, defaults, getAppearance, setAppearance, type Appearance } from '../appearance'
+import { api, jsonFetch } from '../api'
+import { groupHooks, validAddress, mcpEntry, validatePairs, type Transport, type Pair } from './settingsLogic'
 import styles from './SettingsPanel.module.css'
 
 type Scope = 'user' | 'project'
 type Section = 'models' | 'mcp' | 'skills' | 'agents' | 'hooks' | 'permissions' | 'appearance'
 
-const SECTIONS: Array<{ id: Section; label: string }> = [
-  { id: 'models', label: '模型' },
-  { id: 'mcp', label: 'MCP 服务器' },
-  { id: 'skills', label: 'Skills' },
-  { id: 'agents', label: '子 Agent' },
-  { id: 'hooks', label: 'Hooks' },
-  { id: 'permissions', label: '权限' },
-  { id: 'appearance', label: '外观' },
-]
+const SECTIONS = [
+  { id: 'models', label: '模型', icon: Cpu, group: '连接', desc: '配置模型供应商、接口地址和可用模型。' },
+  { id: 'mcp', label: 'MCP 服务器', icon: Cable, desc: '连接外部工具与数据源。' },
+  { id: 'skills', label: 'Skills', icon: Puzzle, group: '智能体', desc: '查看已加载的技能及其来源。' },
+  { id: 'agents', label: '子 Agent', icon: Bot, desc: '管理专用代理的提示词、工具和执行方式。' },
+  { id: 'hooks', label: 'Hooks', icon: Workflow, desc: '在指定事件发生时自动执行操作。' },
+  { id: 'permissions', label: '权限', icon: ShieldCheck, desc: '选择当前会话执行操作时的确认方式。' },
+  { id: 'appearance', label: '外观', icon: Palette, group: '偏好', desc: '更改即时生效，保存在当前浏览器中。' },
+] as const
 
 export interface AgentDefInfo {
   agent_type: string
@@ -29,18 +32,22 @@ export interface AgentDefInfo {
   system_prompt: string
 }
 
-/** 设置面板:800×560 Modal,作用域选择器 + 七节(§9.2)。项目级读写路由到当前打开会话的工作区。 */
+/** 设置面板:作用域选择器 + 七节(§9.2)。项目级读写路由到当前打开会话的工作区。 */
 export default function SettingsPanel({
   onClose,
+  initialSection,
+  onReload,
   workspace,
   sessionId,
 }: {
+  initialSection?: string
+  onReload: () => void
   onClose: () => void
   workspace: string
   sessionId: string | null
 }) {
   const [scope, setScope] = useState<Scope>('project')
-  const [section, setSection] = useState<Section>('models')
+  const [section, setSection] = useState<Section>(() => SECTIONS.find(s => s.id === initialSection)?.id ?? 'models')
   const [data, setData] = useState<Record<string, unknown>>({})
   const [userData, setUserData] = useState<Record<string, unknown>>({})
   const [exists, setExists] = useState(true)
@@ -58,14 +65,59 @@ export default function SettingsPanel({
   >(null)
   const [hookEdit, setHookEdit] = useState<number | 'new' | null>(null)
   const [mode, setMode] = useState('default')
-  const [theme, setTheme] = useState(document.documentElement.dataset.theme ?? 'light')
+  const active = SECTIONS.find(item => item.id === section)!
+  const scoped = ['models', 'mcp', 'agents', 'hooks'].includes(section)
+  const dialog = useRef<HTMLDialogElement>(null)
+  useEffect(() => {
+    const element = dialog.current!
+    element.showModal()
+    return () => element.close()
+  }, [])
 
+  const dirty = useRef(false)
+  const [saving, setSaving] = useState(false)
+  const [loaded, setLoaded] = useState<Scope | null>(null)
+  const [loadError, setLoadError] = useState('')
+  const [diagnostics, setDiagnostics] = useState<string[]>([])
+  const [model, setModel] = useState<{ provider: string; model: string }>()
+  const [connection, setConnection] = useState<McpStatus>()
+  const [connectionError, setConnectionError] = useState(false)
+  const [statusVersion, refreshStatus] = useState(0)
+  const [saveError, setSaveError] = useState('')
+  const [savedPath, setSavedPath] = useState('')
+  const leave = () => {
+    if (saving || (dirty.current && !window.confirm('有未保存的更改，确定放弃吗？'))) return false
+    dirty.current = false
+    setSaveError('')
+    setNotice('')
+    return true
+  }
+  const close = () => { if (leave()) onClose() }
+  useEffect(() => {
+    if (section !== 'mcp' || !workspace) return
+    const controller = new AbortController()
+    setConnectionError(false)
+    jsonFetch<McpStatus>('/api/mcp/status?' + new URLSearchParams({ workspace }), { signal: controller.signal })
+      .then(result => { if (!controller.signal.aborted) setConnection(result) })
+      .catch(() => { if (!controller.signal.aborted) setConnectionError(true) })
+    return () => controller.abort()
+  }, [section, workspace, statusVersion])
+
+  const request = useRef(0)
   const load = useCallback(async () => {
+    const token = ++request.current
     try {
       const res = await api.getSettings(scope, workspace)
+      if (token !== request.current) return
+      setUserData({})
       setData(res.data ?? {})
+      setLoadError('')
+      setLoaded(scope)
       setExists(res.exists)
-    } catch {
+    } catch (e) {
+      if (token !== request.current) return
+      setLoadError(String(e))
+      setLoaded(null)
       setData({})
       setExists(false)
     }
@@ -73,11 +125,12 @@ export default function SettingsPanel({
     const otherScope = scope === 'user' ? 'project' : 'user'
     try {
       const res2 = await api.getSettings(otherScope, workspace)
+      if (token !== request.current) return
       setUserData(res2.data ?? {})
     } catch {
-      setUserData({})
+      if (token === request.current) setUserData({})
     }
-  }, [scope])
+  }, [scope, workspace])
 
   useEffect(() => {
     load()
@@ -87,22 +140,32 @@ export default function SettingsPanel({
     api.skills(workspace).then(setSkills).catch(() => {})
     api.agents(workspace).then(setAgents).catch(() => {})
     if (!sessionId) return
+    api.sessionModel(sessionId).then(setModel).catch(() => setModel(undefined))
     api.permissionMode(sessionId).then((r) => setMode(r.mode)).catch(() => {})
-  }, [])
+  }, [workspace, sessionId])
 
   const otherScope: Scope = scope === 'user' ? 'project' : 'user'
 
   const saveTo = useCallback(
     async (target: Scope, key: 'providers' | 'mcp_servers' | 'hooks', items: unknown[]) => {
+      setSaving(true)
+      setSaveError('')
       try {
         const res = await api.putSettings(target, workspace, key, items)
+        dirty.current = false
         await load()
-        setNotice(
-          res.restart_required ? '已写入,重启 ArchCode 后生效' : '已写入',
-        )
-        setTimeout(() => setNotice(''), 3000)
+        refreshStatus(n => n + 1)
+        setSavedPath(res.path)
+        setNotice(res.restart_required ? '已保存，重启 ArchCode 后生效' : '已保存，点击重载配置后生效')
+        return true
       } catch (e) {
-        setNotice(e instanceof Error ? e.message : String(e))
+        const message = e instanceof Error ? e.message : String(e)
+        setSaveError(message)
+        setNotice(message)
+        dialog.current?.querySelector('.' + styles.content)?.scrollTo({ top: 0 })
+        return false
+      } finally {
+        setSaving(false)
       }
     },
     [workspace, load],
@@ -120,24 +183,45 @@ export default function SettingsPanel({
   const hooks = (data['hooks'] as Array<Record<string, unknown>>) ?? []
 
   return (
-    <div className={styles.overlay} onClick={onClose}>
+    <dialog ref={dialog} aria-label="设置" className={styles.overlay} onClick={close} onCancel={e => { e.preventDefault(); close() }}>
       <div className={styles.panel} onClick={(e) => e.stopPropagation()}>
         <div className={styles.header}>
           <span className={styles.title}>设置</span>
-          <select
+          {scoped && <select
+            aria-label="配置作用域"
             className={styles.scope}
             value={scope}
-            onChange={(e) => setScope(e.target.value as Scope)}
+            onChange={(e) => {
+              if (!leave()) return
+              setLoaded(null)
+              setLoadError('')
+              setNotice('')
+              setSavedPath('')
+              setHookEdit(null)
+              setAgentEdit(null)
+              setAgentOverride(null)
+              setScope(e.target.value as Scope)
+            }}
           >
             <option value="user">用户</option>
             <option value="project">项目</option>
-          </select>
-          <button
+          </select>}
+          <span className={styles.notice} role="status">{notice}</span>
+          {section !== 'appearance' && <button
+            aria-label="重载配置"
             className={styles.closeBtn}
             title="重扫技能/子代理定义并重建 hooks(技能/代理/hooks 改动保存后点此即生效)"
             onClick={async () => {
+              if (dirty.current || saving) { setNotice('请先保存或取消当前更改'); return }
               try {
                 const r = await api.reloadConfigs()
+                setDiagnostics(r.diagnostics ?? [])
+                setSavedPath('')
+                refreshStatus(n => n + 1)
+                onReload()
+                await load()
+                setSkills(await api.skills(workspace))
+                setAgents(await api.agents(workspace))
                 const diag = r.diagnostics?.length ? `;${r.diagnostics.length} 条诊断` : ''
                 setNotice(
                   `已重载 ${r.sessions} 个会话(技能 ${r.skills} / 代理 ${r.agents} / hooks ${r.hooks})${diag}`,
@@ -148,37 +232,65 @@ export default function SettingsPanel({
               setTimeout(() => setNotice(''), 4000)
             }}
           >
-            ⟳
-          </button>
-          <span className={styles.notice}>{notice}</span>
-          <button className={styles.closeBtn} onClick={onClose} aria-label="关闭">
-            ✕
+            <RefreshCw size={16} />
+          </button>}
+          <button className={styles.closeBtn} onClick={close} aria-label="关闭">
+            <X size={18} />
           </button>
         </div>
         <div className={styles.body}>
-          <nav className={styles.nav}>
+          <nav className={styles.nav} aria-label="设置分类">
             {SECTIONS.map((s) => (
-              <button
-                key={s.id}
-                className={`${styles.navItem} ${section === s.id ? styles.navActive : ''}`}
-                onClick={() => {
-                  setSection(s.id)
-                  setSkillDetail(null)
-                  setAgentDetail(null)
-                  setAgentEdit(null)
-                  setAgentOverride(null)
-                  setHookEdit(null)
-                }}
-              >
-                {s.label}
-              </button>
+              <Fragment key={s.id}>
+                {'group' in s && <span className={styles.group}>{s.group}</span>}
+                <button
+                  aria-current={section === s.id ? 'page' : undefined}
+                  className={`${styles.navItem} ${section === s.id ? styles.navActive : ''}`}
+                  onClick={() => {
+                    if (section === s.id || !leave()) return
+                    setNotice('')
+                    setSavedPath('')
+                    setDiagnostics([])
+                    setSection(s.id)
+                    setSkillDetail(null)
+                    setAgentDetail(null)
+                    setAgentEdit(null)
+                    setAgentOverride(null)
+                    setHookEdit(null)
+                  }}
+                >
+                  <s.icon size={16} /> {s.label}
+                </button>
+              </Fragment>
             ))}
           </nav>
-          <div className={styles.content}>
-            {!exists && <div className={styles.hint}>该作用域尚无 config.yaml,保存时将创建。</div>}
+          <div className={styles.content} aria-busy={saving}
+            ref={el => { if (el) el.inert = saving }}
+            onChangeCapture={e => {
+              if ((e.target as HTMLElement).closest('.' + styles.formCard) && section !== 'permissions') dirty.current = true
+            }}
+            onClickCapture={e => {
+              if (saving) { e.preventDefault(); e.stopPropagation(); return }
+              const target = (e.target as HTMLElement).closest('button')
+              if (target?.hasAttribute('data-dirty')) dirty.current = true
+              if ((target?.classList.contains(styles.cancelBtn) || target?.classList.contains(styles.backBtn)) && !leave()) e.stopPropagation()
+            }}
+            key={section + (scoped ? scope : '')}>
+            <div className={styles.heading}>
+              <h2>{active.label}</h2>
+              <span>{active.desc}</span>
+            </div>
+            {savedPath && <div className={styles.hint}>已写入 {savedPath}</div>}
+            {diagnostics.map((msg, i) => <div key={i} className={styles.errorText}>{msg}</div>)}
+            {saveError && <div role="alert" className={styles.errorText}>{saveError}</div>}
+            {['models', 'mcp', 'hooks'].includes(section) && loaded !== scope &&
+              (loadError ? <div role="alert" className={styles.errorText}>{loadError} <button onClick={load}>重试</button></div>
+                : <div role="status" className={styles.hint}>正在加载配置…</div>)}
+            {['models', 'mcp', 'hooks'].includes(section) && loaded === scope && !exists && <div className={styles.hint}>首次保存时会在当前作用域创建 config.yaml。</div>}
 
-            {section === 'models' && (
+            {section === 'models' && loaded === scope && (
               <ProviderSection
+                current={model}
                 items={providers}
                 readOnlyItems={(userData['providers'] as Array<Record<string, unknown>>) ?? []}
                 scope={scope}
@@ -187,8 +299,10 @@ export default function SettingsPanel({
                 onSaveOther={(items) => saveTo(otherScope, 'providers', items)}
               />
             )}
-            {section === 'mcp' && (
+            {section === 'mcp' && loaded === scope && (
               <McpSection
+                status={connectionError ? null : connection}
+                refresh={() => refreshStatus(n => n + 1)}
                 items={mcpServers}
                 readOnlyItems={(userData['mcp_servers'] as Array<Record<string, unknown>>) ?? []}
                 scope={scope}
@@ -216,11 +330,11 @@ export default function SettingsPanel({
                         <div className={styles.rowDesc}>{s.description}</div>
                       </div>
                       <span className={styles.tag}>{sourceLabel(s.source)}</span>
-                      <span className={styles.rowChevron}>›</span>
+                      <ChevronRight className={styles.rowChevron} size={16} />
                     </button>
                   ))}
                   <div className={styles.hint}>
-                    点击条目查看详情;编辑技能请修改对应 SKILL.md 文件。
+                    点击技能查看详情。可在对应的 SKILL.md 文件中编辑。
                   </div>
                 </div>
               )
@@ -233,17 +347,17 @@ export default function SettingsPanel({
                   (editing && editing.source !== 'builtin'
                     ? (editing.source as Scope)
                     : scope)
-                const editWorkspace = agentOverride?.scope ?? workspace
                 return (
                   <AgentEditForm
                     initial={editing}
                     scope={editScope}
-                    workspace={editWorkspace}
+                    workspace={workspace}
                     onBack={() => {
                       setAgentEdit(null)
                       setAgentOverride(null)
                     }}
                     onSaved={(msg) => {
+                      dirty.current = false
                       api.agents(workspace).then(setAgents).catch(() => {})
                       setNotice(msg)
                       window.setTimeout(() => setNotice(''), 4000)
@@ -301,31 +415,30 @@ export default function SettingsPanel({
                           <div className={styles.rowMain}>
                             <div className={styles.rowTitle}>{a.agent_type}</div>
                             <div className={styles.rowDesc}>{a.when_to_use}</div>
+                            <div className={styles.rowDesc}>{a.model || '继承模型'} · {a.permission_mode || '默认权限'} · {a.tools?.length ? a.tools.length + ' 个指定工具' : '继承工具'}</div>
                           </div>
                           <span className={styles.tag}>{sourceLabel(a.source)}</span>
                           <span className={styles.tag}>{a.background ? '后台' : '前台'}</span>
-                          <span className={styles.rowChevron}>›</span>
+                          <ChevronRight className={styles.rowChevron} size={16} />
                         </button>
                       ))}
                     </>
                   )}
                   <div className={styles.hint}>
-                    点击可编辑(内置定义只读);新建写入 当前作用域 的 `.archcode/agents/&lt;名字&gt;.md`,
-                    保存后点右上 ⟳ 即生效。
+                    内置定义只读，可复制后编辑。保存后点击右上角的重载按钮使配置生效。
                   </div>
                 </div>
               )
             })()}
-            {section === 'hooks' && (() => {
+            {section === 'hooks' && loaded === scope && (() => {
               if (hookEdit !== null) {
                 return (
                   <HookEditForm
                     hooks={hooks}
                     editing={hookEdit}
                     scope={scope}
-                    onSave={(items) => {
-                      save('hooks', items)
-                      setHookEdit(null)
+                    onSave={async (items) => {
+                      if (await save('hooks', items)) setHookEdit(null)
                     }}
                     onBack={() => setHookEdit(null)}
                   />
@@ -334,51 +447,25 @@ export default function SettingsPanel({
               return (
                 <div>
                   <div className={styles.listHeadRow}>
-                    <span className={styles.listHead}>当前作用域声明 {hooks.length} 条</span>
+                    <span className={styles.listHead}>{scope === 'project' ? '项目' : '用户'}级钩子 · {hooks.length} 条</span>
                     <button type="button" className={styles.addBtn} onClick={() => setHookEdit('new')}>
                       + 新建钩子
                     </button>
                   </div>
                   {hooks.length === 0 && (
-                    <div className={styles.hint}>当前作用域未声明 hook</div>
+                    <div className={styles.hint}>当前作用域暂无钩子</div>
                   )}
-                  {hooks.map((h, i) => {
-                    const action = (h['action'] as Record<string, unknown>) ?? {}
-                    const type = String(action['type'] ?? '')
-                    const main =
-                      type === 'command'
-                        ? String(action['command'] ?? '')
-                        : type === 'http'
-                          ? String(action['url'] ?? '')
-                          : type === 'prompt'
-                            ? String(action['message'] ?? '')
-                            : String(action['prompt'] ?? '')
-                    return (
-                      <button
-                        key={i}
-                        type="button"
-                        className={`${styles.row} ${styles.rowClickable}`}
-                        onClick={() => setHookEdit(i)}
-                      >
-                        <div className={styles.rowMain}>
-                          <div className={styles.rowTitle}>
-                            {String(h['id'] ?? `#${i}`)} · {String(h['event'] ?? '')}
-                          </div>
-                          <div className={styles.rowDesc}>
-                            {type} · {main}
-                            {h['if'] ? ` · if: ${String(h['if'])}` : ''}
-                          </div>
-                        </div>
-                        <span className={styles.tag}>{String(h['__source__'] ?? '')}</span>
-                        {h['reject'] ? <span className={styles.tag}>reject</span> : null}
-                        {h['once'] ? <span className={styles.tag}>once</span> : null}
-                        <span className={styles.rowChevron}>›</span>
-                      </button>
-                    )
-                  })}
+                  {groupHooks(hooks).map(([event, indexes]) => (
+                    <section className={styles.hookGroup} key={event}>
+                      <h3>{HOOK_EVENTS.find(([key]) => key === event)?.[1] || event}
+                        <span>{indexes.length}</span>
+                      </h3>
+                      {indexes.map(i => <HookRow key={i} hook={hooks[i]} index={i}
+                        edit={() => setHookEdit(i)} />)}
+                    </section>
+                  ))}
                   <div className={styles.hint}>
-                    8 类生命周期事件 × 4 种执行方式(命令/注入提示/HTTP/子 agent);保存写入当前作用域
-                    config.yaml,保存后点右上 ⟳ 即生效。条件用 if 表达式,留空 = 总是触发。
+                    条件留空时，每次事件都会触发。保存后点击右上角的重载按钮使配置生效。
                   </div>
                 </div>
               )
@@ -399,21 +486,28 @@ export default function SettingsPanel({
                     ).map(([m, title, desc]) => (
                       <button
                         key={m}
+                        disabled={!sessionId}
+                        aria-pressed={!!sessionId && mode === m}
                         type="button"
-                        className={`${styles.permRow} ${mode === m ? styles.permRowActive : ''}`}
+                        className={`${styles.permRow} ${sessionId && mode === m ? styles.permRowActive : ''}`}
                         onClick={async () => {
-                          setMode(m)
-                          if (sessionId) await api.setPermissionMode(sessionId, m)
+                          if (!sessionId) return
+                          try {
+                            await api.setPermissionMode(sessionId, m)
+                            setMode(m)
+                          } catch (e) {
+                            setNotice(String(e))
+                          }
                         }}
                       >
-                        <span className={styles.permRadio} data-on={mode === m || undefined} />
+                        <span className={styles.permRadio} data-on={sessionId && mode === m || undefined} />
                         <div className={styles.rowMain}>
                           <div className={styles.rowTitle}>
                             {m} · {title}
                           </div>
                           <div className={styles.rowDesc}>{desc}</div>
                         </div>
-                        {mode === m && (
+                        {sessionId && mode === m && (
                           <svg width={15} height={15} viewBox="0 0 16 16" fill="none" aria-hidden>
                             <path
                               d="M3 8.5l3.5 3.5L13 5"
@@ -428,37 +522,22 @@ export default function SettingsPanel({
                   </div>
                 </div>
                 <div className={styles.hint}>
-                  切换即时生效,composer 右下角的模式标签与此处联动。
+                  权限变更立即生效，仅影响当前会话。
                 </div>
               </div>
             )}
-            {section === 'appearance' && (
-              <div className={styles.modeRow}>
-                {['light', 'dark'].map((t) => (
-                  <button
-                    key={t}
-                    className={`${styles.modeChip} ${theme === t ? styles.modeChipActive : ''}`}
-                    onClick={() => {
-                      setTheme(t)
-                      document.documentElement.dataset.theme = t
-                      localStorage.setItem('ac-theme', t)
-                    }}
-                  >
-                    {t === 'light' ? '浅色' : '深色'}
-                  </button>
-                ))}
-              </div>
-            )}
+            {section === 'appearance' && <AppearanceSection />}
           </div>
         </div>
       </div>
-    </div>
+    </dialog>
   )
 }
 
 /** Provider 行列表 + 添加表单(§9.1 ModelsSection 的极简版)。 */
 /** 供应商管理:列表 ↔ 编辑表单(字段对应 ProviderConfig,重启生效)。 */
 function ProviderSection({
+  current,
   items,
   readOnlyItems,
   scope,
@@ -466,15 +545,17 @@ function ProviderSection({
   onSave,
   onSaveOther,
 }: {
+  current?: { provider: string; model: string }
   items: Array<Record<string, unknown>>
   readOnlyItems: Array<Record<string, unknown>>
   scope: Scope
   otherScope: Scope
-  onSave: (items: unknown[]) => void
-  onSaveOther: (items: unknown[]) => void
+  onSave: (items: unknown[]) => Promise<boolean>
+  onSaveOther: (items: unknown[]) => Promise<boolean>
 }) {
   type Editing = { source: 'current' | 'other'; idx: number } | 'new'
   const [editing, setEditing] = useState<Editing | null>(null)
+  const [clearKey, setClearKey] = useState(false)
   const [form, setForm] = useState({
     name: '',
     protocol: 'openai-compat',
@@ -488,6 +569,7 @@ function ProviderSection({
   const set = (k: string, v: string | boolean) => setForm((f) => ({ ...f, [k]: v }))
 
   const startEdit = (source: 'current' | 'other', idx: number | 'new') => {
+    setClearKey(false)
     if (idx !== 'new') setEditing({ source, idx })
     else setEditing('new')
     if (idx === 'new') {
@@ -509,7 +591,7 @@ function ProviderSection({
       protocol: String(p['protocol'] ?? 'openai-compat'),
       base_url: String(p['base_url'] ?? ''),
       model: String(p['model'] ?? ''),
-      api_key: String(p['api_key'] ?? ''),
+      api_key: '',
       max_output_tokens: String(p['max_output_tokens'] ?? 16384),
       context_window: String(p['context_window'] ?? 0),
       thinking: Boolean(p['thinking']),
@@ -524,30 +606,29 @@ function ProviderSection({
       source === 'current'
         ? scope === 'project' ? '项目' : '用户'
         : otherScope === 'project' ? '项目' : '用户'
-    const canSave =
-      form.name.trim() !== '' && form.base_url.trim() !== '' && form.model.trim() !== ''
+    const original = isNew ? {} : originList[editing.idx]
+    const error = !form.name.trim() || !form.model.trim() ? '请填写名称和模型名' :
+      isNew && originList.some(item => item.name === form.name.trim()) ? '同一作用域中已有该供应商' :
+      !validAddress(form.base_url) && !/^\$\{[A-Za-z_]\w*\}/.test(form.base_url) ? '请输入有效的 HTTP 或 HTTPS 地址' :
+      !/^\d+$/.test(form.max_output_tokens) || Number(form.max_output_tokens) < 1 ? '输出上限必须为正整数' :
+      !/^\d+$/.test(form.context_window) ? '上下文窗口必须为非负整数' : ''
+    const persist = async (next: unknown[]) => {
+      const success = await (source === 'current' ? onSave : onSaveOther)(next)
+      if (success) setEditing(null)
+    }
     const save = () => {
       const entry: Record<string, unknown> = {
-        ...(isNew ? {} : (originList[editing.idx] as Record<string, unknown>)),
+        ...original,
         name: form.name.trim(),
         protocol: form.protocol,
         base_url: form.base_url.trim(),
         model: form.model.trim(),
-        api_key: form.api_key.trim(),
+        ...(clearKey || form.api_key.trim() ? { api_key: clearKey ? '' : form.api_key.trim() } : {}),
         max_output_tokens: parseInt(form.max_output_tokens, 10) || 16384,
         context_window: parseInt(form.context_window, 10) || 0,
         thinking: form.thinking,
       }
-      if (source === 'current') {
-        onSave(isNew ? [...items, entry] : items.map((p, j) => (j === editing.idx ? entry : p)))
-      } else {
-        onSaveOther(
-          isNew
-            ? [...readOnlyItems, entry]
-            : readOnlyItems.map((p, j) => (j === editing.idx ? entry : p)),
-        )
-      }
-      setEditing(null)
+      void persist(isNew ? [...originList, entry] : originList.map((p, j) => j === editing.idx ? entry : p))
     }
     return (
       <div>
@@ -558,7 +639,8 @@ function ProviderSection({
           {isNew ? '添加供应商' : `编辑 · ${form.name}`}
         </div>
         <div className={styles.formCard}>
-          <div className={styles.formScope}>作用域: {scopeLabel}</div>
+          <div className={styles.formScope}>保存位置 · {scopeLabel}</div>
+          <div className={styles.subhead}>基础信息</div>
           <div className={styles.fieldRow}>
             <div>
               <label className={styles.fieldLabel}>名称</label>
@@ -583,7 +665,8 @@ function ProviderSection({
               </select>
             </div>
           </div>
-          <label className={styles.fieldLabel}>base_url</label>
+          <div className={styles.subhead}>模型与凭据</div>
+          <label className={styles.fieldLabel}>接口地址 · base_url</label>
           <input
             className={styles.input}
             placeholder="如 https://api.deepseek.com"
@@ -601,17 +684,24 @@ function ProviderSection({
           <input
             className={styles.input}
             type="password"
-            placeholder="留空则读取环境变量"
+            autoComplete="new-password"
+            disabled={clearKey}
+            placeholder={original.api_key ? '留空保留现有密钥，输入新密钥以替换' : '可选'}
             value={form.api_key}
             onChange={(e) => set('api_key', e.target.value)}
           />
+          {!!original.api_key && <label className={styles.toggleRow}>
+            清除已保存的密钥
+            <input type="checkbox" checked={clearKey} onChange={e => setClearKey(e.target.checked)} />
+          </label>}
+          <div className={styles.subhead}>高级参数</div>
           <div className={styles.fieldRow}>
             <div>
               <label className={styles.fieldLabel}>最大输出 tokens</label>
               <input
                 className={styles.input}
                 type="number"
-                min={1024}
+                min={1}
                 value={form.max_output_tokens}
                 onChange={(e) => set('max_output_tokens', e.target.value)}
               />
@@ -635,18 +725,16 @@ function ProviderSection({
               onChange={(e) => set('thinking', e.target.checked)}
             />
           </div>
+          {error && <div className={styles.errorText}>{error}</div>}
           <div className={styles.editActions}>
             {!isNew && (
               <button
                 type="button"
                 className={styles.deleteBtn}
                 onClick={() => {
-                  if (source === 'current') {
-                    onSave(items.filter((_, j) => j !== editing.idx))
-                  } else {
-                    onSaveOther(readOnlyItems.filter((_, j) => j !== editing.idx))
+                  if (window.confirm('确定删除供应商 ' + form.name + ' 吗？')) {
+                    void persist(originList.filter((_, j) => j !== editing.idx))
                   }
-                  setEditing(null)
                 }}
               >
                 删除
@@ -659,7 +747,7 @@ function ProviderSection({
             <button
               type="button"
               className={styles.addBtn}
-              disabled={!canSave}
+              disabled={!!error}
               onClick={save}
             >
               保存
@@ -667,7 +755,7 @@ function ProviderSection({
           </div>
         </div>
         <div className={styles.hint}>
-          保存写入当前作用域 config.yaml 的 providers 列表;重启 ArchCode 后生效。
+          配置写入{scopeLabel}级 config.yaml，重启 ArchCode 后生效。
         </div>
       </div>
     )
@@ -676,10 +764,10 @@ function ProviderSection({
   return (
     <div>
       {items.length === 0 && readOnlyItems.length > 0 && (
-        <div className={styles.hint}>当前作用域未配置,以下为生效的 用户级 配置(只读,编辑请切换作用域)。</div>
+        <div className={styles.hint}>当前作用域暂无配置。下方条目来自{otherScope === 'user' ? '用户级' : '项目级'}配置，编辑后会写回原文件。</div>
       )}
       <div className={styles.listHeadRow}>
-        <span className={styles.listHead}>当前作用域已配置 {items.length} 个</span>
+        <span className={styles.listHead}>{scope === 'project' ? '项目' : '用户'}级配置 · {items.length} 个</span>
         <button type="button" className={styles.addBtn} onClick={() => startEdit('current', 'new')}>
           + 添加供应商
         </button>
@@ -706,9 +794,10 @@ function ProviderSection({
               {String(p['protocol'] ?? '')} · {String(p['base_url'] ?? '')}
             </div>
           </div>
-          <span className={styles.tag}>{p['api_key'] ? 'key ✓' : 'key 缺失'}</span>
+          {current && current.provider === p.name && current.model === p.model &&
+            (otherScope === 'project' || !items.length) && <span className={styles.tag} data-status="connected">当前使用</span>}
           <span className={styles.tag}>{otherScope === 'user' ? '用户级' : '项目级'}</span>
-          <span className={styles.rowChevron}>›</span>
+          <ChevronRight className={styles.rowChevron} size={16} />
         </button>
       ))}
       {items.map((p, i) => (
@@ -726,257 +815,172 @@ function ProviderSection({
               {String(p['protocol'] ?? '')} · {String(p['base_url'] ?? '')}
             </div>
           </div>
-          <span className={styles.tag}>{p['api_key'] ? 'key ✓' : 'key 缺失'}</span>
-          <span className={styles.rowChevron}>›</span>
+          {current && current.provider === p.name && current.model === p.model &&
+            (scope === 'project' || !readOnlyItems.length) && <span className={styles.tag} data-status="connected">当前使用</span>}
+          <span className={styles.tag}>{sourceLabel(scope)}</span>
+          <ChevronRight className={styles.rowChevron} size={16} />
         </button>
       ))}
       {items.length > 0 && (
-        <div className={styles.hint}>点击条目编辑;变更需重启 ArchCode 生效。</div>
+        <div className={styles.hint}>点击条目可编辑。重启 ArchCode 后配置生效。</div>
       )}
     </div>
   )
 }
 
-/** MCP 行列表 + 添加表单(stdio/http 二选一)。 */
+interface McpStatus {
+  servers: Array<{ name: string; status: 'idle' | 'connected' | 'failed'; tools: number }>
+  pending_restart: string[]
+}
+
+function ConnectionBadge({ status, name }: { status: McpStatus | null | undefined; name: string }) {
+  const server = status?.servers.find(item => item.name === name)
+  const pending = status?.pending_restart?.includes(name)
+  const text = status === null ? '状态不可用' : !status ? '正在查询' :
+    pending ? '等待重启' : server?.status === 'connected' ? '已连接 · ' + server.tools + ' 个工具' :
+    server?.status === 'failed' ? '连接失败' : '尚未连接'
+  return <span className={styles.tag} data-status={pending ? 'pending' : server?.status}>{text}</span>
+}
+
+function DictFields({ label, rows, change }: { label: string; rows: Pair[]; change: (rows: Pair[]) => void }) {
+  return (
+    <>
+      <div className={styles.fieldLabel}>{label}</div>
+      {rows.map(([name, value], index) => (
+        <div key={index} className={styles.entryRow}>
+          <input className={styles.input} aria-label={label + '名称'} placeholder="名称" value={name}
+            onChange={e => change(rows.map((pair, i) => i === index ? [e.target.value, value] : pair))} />
+          <input className={styles.input} aria-label={label + '值'} placeholder="值" type="password"
+            autoComplete="new-password" value={value}
+            onChange={e => change(rows.map((pair, i) => i === index ? [name, e.target.value] : pair))} />
+          <button data-dirty aria-label={'移除' + label} className={styles.closeBtn}
+            onClick={() => change(rows.filter((_, i) => i !== index))}><X size={15} /></button>
+        </div>
+      ))}
+      <button className={styles.inlineAction} data-dirty onClick={() => change([...rows, ['', '']])}>＋ 添加{label}</button>
+    </>
+  )
+}
+
 function McpSection({
-  items,
-  readOnlyItems,
-  scope,
-  otherScope,
-  onSave,
-  onSaveOther,
+  items, readOnlyItems, scope, otherScope, onSave, onSaveOther, status, refresh,
 }: {
-  items: Array<Record<string, unknown>>
-  readOnlyItems: Array<Record<string, unknown>>
+  items: Record<string, unknown>[]
+  readOnlyItems: Record<string, unknown>[]
   scope: Scope
   otherScope: Scope
-  onSave: (items: unknown[]) => void
-  onSaveOther: (items: unknown[]) => void
+  onSave: (items: unknown[]) => Promise<boolean>
+  onSaveOther: (items: unknown[]) => Promise<boolean>
+  status?: McpStatus | null
+  refresh: () => void
 }) {
-  // 编辑态:null = 列表;'new' = 新建(写当前作用域);{source,idx} = 编辑对应
-  // 作用域文件的条目('other' 保存时写回其来源文件)
-  type Editing = { source: 'current' | 'other'; idx: number } | 'new'
-  const [editing, setEditing] = useState<Editing | null>(null)
-  const [form, setForm] = useState({ name: '', type: 'stdio', command: '', args: '', url: '', env: '' })
-  const set = (k: string, v: string) => setForm((f) => ({ ...f, [k]: v }))
-
-  const startEdit = (source: 'current' | 'other', idx: number | 'new') => {
-    if (idx !== 'new') setEditing({ source, idx })
-    else setEditing('new')
-    if (idx === 'new') {
-      setForm({ name: '', type: 'stdio', command: '', args: '', url: '', env: '' })
-      return
-    }
-    const s = (source === 'current' ? items : readOnlyItems)[idx] as Record<string, unknown>
-    const isHttp = Boolean(s['url'])
-    const env = String((s['env'] as Record<string, unknown>) ? Object.entries(s['env'] as Record<string, unknown>).map(([k, v]) => `${k}=${String(v)}`).join('\n') : '')
+  const [editing, setEditing] = useState<{ target: Scope; index: number } | null>(null)
+  const [form, setForm] = useState<Transport>()
+  const update = (patch: Partial<Transport>) => setForm(previous => ({ ...previous!, ...patch }))
+  const startEdit = (target: Scope, index: number) => {
+    const item = (target === scope ? items : readOnlyItems)[index] ?? {}
+    const pairs = (input: unknown): Pair[] => Object.entries(input ?? {}).map(([key, value]) => [key, String(value)])
     setForm({
-      name: String(s['name'] ?? ''),
-      type: isHttp ? 'http' : 'stdio',
-      command: String(s['command'] ?? ''),
-      args: ((s['args'] as string[]) ?? []).join(' '),
-      url: String(s['url'] ?? ''),
-      env,
+      name: String(item.name ?? ''), type: item.url ? 'http' : 'stdio', url: String(item.url ?? ''),
+      command: String(item.command ?? ''), args: (item.args as string[]) ?? [],
+      env: pairs(item.env), headers: pairs(item.headers),
     })
+    setEditing({ target, index })
   }
-
-  if (editing !== null) {
-    const isNew = editing === 'new'
-    const source = isNew ? 'current' : editing.source
-    const originList = source === 'current' ? items : readOnlyItems
-    const scopeLabel =
-      source === 'current'
-        ? scope === 'project' ? '项目' : '用户'
-        : otherScope === 'project' ? '项目' : '用户'
-    const canSave =
-      form.name.trim() !== '' &&
-      (form.type === 'http' ? form.url.trim() !== '' : form.command.trim() !== '')
+  const back = () => { setEditing(null); setForm(undefined) }
+  if (editing && form) {
+    const { target, index } = editing
+    const source = target === scope ? items : readOnlyItems
+    const save = target === scope ? onSave : onSaveOther
+    const http = form.type === 'http'
+    const error = !form.name.trim() ? '请填写服务器名称' :
+      source.some((s, i) => i !== index && s.name === form.name.trim()) ? '同一作用域中已有该名称' :
+      http && !validAddress(form.url) ? '请输入有效的 HTTP 或 HTTPS 地址' :
+      !http && !form.command.trim() ? '请填写本地命令' : validatePairs(http ? form.headers : form.env, http)
     return (
       <div>
-        <button type="button" className={styles.backBtn} onClick={() => setEditing(null)}>
-          ‹ 返回列表
-        </button>
-        <div className={styles.detailTitle}>{isNew ? '新建 MCP 服务器' : `编辑 · ${form.name}`}</div>
+        <button className={styles.backBtn} onClick={back}>‹ 返回列表</button>
+        <div className={styles.detailTitle}>{index < 0 ? '新建 MCP 服务器' : '编辑 · ' + form.name}</div>
         <div className={styles.formCard}>
-          <div className={styles.formScope}>作用域: {scopeLabel}</div>
-          <label className={styles.fieldLabel}>名称</label>
-          <input
-            className={styles.input}
-            placeholder="如 ocr-tool"
-            value={form.name}
-            onChange={(e) => set('name', e.target.value)}
-          />
-          <label className={styles.fieldLabel}>类型</label>
-          <select
-            className={styles.input}
-            value={form.type}
-            onChange={(e) => set('type', e.target.value)}
-          >
-            <option value="stdio">stdio(本地命令)</option>
-            <option value="http">http(远程服务)</option>
-          </select>
-          {form.type === 'stdio' ? (
+          <div className={styles.formScope}>保存位置 · {sourceLabel(target)} config.yaml</div>
+          <div className={styles.fieldRow}>
+            <label className={styles.fieldLabel}>名称
+              <input className={styles.input} placeholder="如 ocr-tool" value={form.name} onChange={e => update({ name: e.target.value })} />
+            </label>
+            <label className={styles.fieldLabel}>连接方式
+              <select className={styles.input} value={form.type} onChange={e => update({ type: e.target.value })}>
+                <option value="stdio">stdio · 本地命令</option>
+                <option value="http">HTTP · 远程服务</option>
+              </select>
+            </label>
+          </div>
+          {http ? (
             <>
-              <label className={styles.fieldLabel}>命令</label>
-              <input
-                className={styles.input}
-                placeholder="如 python"
-                value={form.command}
-                onChange={(e) => set('command', e.target.value)}
-              />
-              <label className={styles.fieldLabel}>参数(空格分隔)</label>
-              <input
-                className={styles.input}
-                placeholder="如 server.py --port 8080"
-                value={form.args}
-                onChange={(e) => set('args', e.target.value)}
-              />
-              <label className={styles.fieldLabel}>环境变量(可选,每行 KEY=VALUE)</label>
-              <textarea
-                className={styles.input}
-                rows={3}
-                placeholder={'如 API_KEY=sk-xxx'}
-                value={form.env}
-                onChange={(e) => set('env', e.target.value)}
-              />
+              <label className={styles.fieldLabel}>URL
+                <input className={styles.input} value={form.url} placeholder="https://example.com/mcp"
+                  onChange={e => update({ url: e.target.value })} />
+              </label>
+              <DictFields label="请求头" rows={form.headers} change={headers => update({ headers })} />
             </>
           ) : (
             <>
-              <label className={styles.fieldLabel}>URL</label>
-              <input
-                className={styles.input}
-                placeholder="如 http://127.0.0.1:8000/mcp"
-                value={form.url}
-                onChange={(e) => set('url', e.target.value)}
-              />
+              <label className={styles.fieldLabel}>命令
+                <input className={styles.input} placeholder="如 python" value={form.command} onChange={e => update({ command: e.target.value })} />
+              </label>
+              <div className={styles.fieldLabel}>参数 · 每行一个，保留空格</div>
+              {form.args.map((arg, index) => (
+                <div className={styles.entryRow} key={index}>
+                  <input className={styles.input} aria-label={'参数 ' + (index + 1)} value={arg}
+                    onChange={e => update({ args: form.args.map((a, i) => i === index ? e.target.value : a) })} />
+                  <button className={styles.closeBtn} data-dirty aria-label="移除参数"
+                    onClick={() => update({ args: form.args.filter((_, i) => i !== index) })}><X size={15} /></button>
+                </div>
+              ))}
+              <button className={styles.inlineAction} data-dirty onClick={() => update({ args: [...form.args, ''] })}>＋ 添加参数</button>
+              <DictFields label="环境变量" rows={form.env} change={env => update({ env })} />
             </>
           )}
-        </div>
+          {error && <div className={styles.errorText}>{error}</div>}
           <div className={styles.editActions}>
-            {!isNew && (
-              <button
-                type="button"
-                className={styles.deleteBtn}
-                onClick={() => {
-                  if (source === 'current') {
-                    onSave(items.filter((_, j) => j !== editing.idx))
-                  } else {
-                    onSaveOther(readOnlyItems.filter((_, j) => j !== editing.idx))
-                  }
-                  setEditing(null)
-                }}
-              >
-                删除
-              </button>
-            )}
-          <span className={styles.spring} />
-          <button type="button" className={styles.cancelBtn} onClick={() => setEditing(null)}>
-            取消
-          </button>
-          <button
-            type="button"
-            className={styles.addBtn}
-            disabled={!canSave}
-            onClick={() => {
-              const entry =
-                form.type === 'http'
-                  ? { name: form.name.trim(), url: form.url.trim() }
-                  : {
-                      name: form.name.trim(),
-                      command: form.command.trim(),
-                      args: form.args.trim() ? form.args.trim().split(/\s+/) : [],
-                      env: Object.fromEntries(
-                        form.env
-                          .split('\n')
-                          .map((l) => l.trim())
-                          .filter((l) => l.includes('='))
-                          .map((l) => {
-                            const eq = l.indexOf('=')
-                            return [l.slice(0, eq).trim(), l.slice(eq + 1).trim()]
-                          }),
-                      ),
-                    }
-              if (source === 'current') {
-                onSave(isNew ? [...items, entry] : items.map((it, j) => (j === editing.idx ? entry : it)))
-              } else {
-                onSaveOther(
-                  isNew
-                    ? [...readOnlyItems, entry]
-                    : readOnlyItems.map((it, j) => (j === editing.idx ? entry : it)),
-                )
-              }
-              setEditing(null)
-            }}
-          >
-            保存
-          </button>
+            {index >= 0 && <button className={styles.deleteBtn} onClick={async () => {
+              if (window.confirm('确定删除 ' + source[index].name + ' 吗？') && await save(source.filter((_, i) => i !== index))) back()
+            }}>删除</button>}
+            <span className={styles.spring} />
+            <button className={styles.cancelBtn} onClick={back}>取消</button>
+            <button className={styles.addBtn} disabled={!!error} onClick={async () => {
+              const next = source.slice()
+              next[index < 0 ? next.length : index] = mcpEntry(source[index] ?? {}, form)
+              if (await save(next)) back()
+            }}>保存</button>
+          </div>
         </div>
-        <div className={styles.hint}>保存写入 {`{作用域}`} config.yaml;MCP 变更需重启生效。</div>
+        <div className={styles.hint}>保存后重启 ArchCode 生效。切换连接方式会清除另一种方式的字段。</div>
       </div>
     )
   }
 
   return (
     <div>
-      {items.length === 0 && readOnlyItems.length > 0 && (
-        <div className={styles.hint}>当前作用域未配置,以下为生效的 {otherScope === 'user' ? '用户级' : '项目级'} 配置(点击可编辑,写回其来源文件)。</div>
-      )}
-      {items.length === 0 && readOnlyItems.length === 0 && (
-        <div className={styles.hint}>当前作用域未配置 MCP 服务器。</div>
-      )}
       <div className={styles.listHeadRow}>
-        <span className={styles.listHead}>当前作用域已配置 {items.length} 个</span>
-        <button type="button" className={styles.addBtn} onClick={() => startEdit('current', 'new')}>
-          + 新建
-        </button>
+        <button className={styles.inlineAction} onClick={refresh}><RefreshCw size={13} /> 刷新状态</button>
+        <button className={styles.addBtn} onClick={() => startEdit(scope, -1)}>＋ 新建</button>
       </div>
-      {readOnlyItems.map((s, i) => {
-        const isHttp = Boolean(s['url'])
+      {!items.length && !readOnlyItems.length && <div className={styles.emptyState}>还没有配置 MCP 服务器</div>}
+      {[scope, otherScope].map(target => (target === scope ? items : readOnlyItems).map((entry, i) => {
+        const name = String(entry.name)
+        const hidden = target === 'user' && (scope === 'project' ? items : readOnlyItems).length > 0
         return (
-          <button
-            key={`ro-${i}`}
-            type="button"
-            className={`${styles.row} ${styles.rowClickable}`}
-            onClick={() => startEdit('other', i)}
-            title="点击编辑(写回其来源作用域文件)"
-          >
+          <button key={target + i} className={styles.row + ' ' + styles.rowClickable} onClick={() => startEdit(target, i)}>
             <div className={styles.rowMain}>
-              <div className={styles.rowTitle}>{String(s['name'] ?? '')}</div>
-              <div className={styles.rowDesc}>
-                {isHttp
-                  ? String(s['url'])
-                  : `${String(s['command'] ?? '')} ${(s['args'] as string[])?.join(' ') ?? ''}`}
-              </div>
+              <div className={styles.rowTitle}>{name}</div>
+              <div className={styles.rowDesc}>{sourceLabel(target)} · {entry.url ? 'HTTP' : 'stdio · ' + entry.command}</div>
             </div>
-            <span className={styles.tag}>{isHttp ? 'http' : 'stdio'}</span>
-            <span className={styles.tag}>{otherScope === 'user' ? '用户级' : '项目级'}</span>
-            <span className={styles.rowChevron}>›</span>
+            {hidden ? <span className={styles.tag}>项目配置已覆盖</span> : <ConnectionBadge name={name} status={status} />}
+            <ChevronRight className={styles.rowChevron} size={16} />
           </button>
         )
-      })}
-      {items.map((s, i) => {
-        const isHttp = Boolean(s['url'])
-        return (
-          <button
-            key={i}
-            type="button"
-            className={`${styles.row} ${styles.rowClickable}`}
-            onClick={() => startEdit('current', i)}
-          >
-            <div className={styles.rowMain}>
-              <div className={styles.rowTitle}>{String(s['name'] ?? '')}</div>
-              <div className={styles.rowDesc}>
-                {isHttp
-                  ? String(s['url'])
-                  : `${String(s['command'] ?? '')} ${(s['args'] as string[])?.join(' ') ?? ''}`}
-              </div>
-            </div>
-            <span className={styles.tag}>{isHttp ? 'http' : 'stdio'}</span>
-            <span className={styles.rowChevron}>›</span>
-          </button>
-        )
-      })}
-      <div className={styles.hint}>点击条目编辑(来源条目写回其作用域文件);MCP 变更需重启生效。</div>
+      }))}
+      <div className={styles.hint}>状态来自当前工作区。编辑写回来源文件，重启 ArchCode 后生效。</div>
     </div>
   )
 }
@@ -1016,7 +1020,7 @@ function SkillDetail({
         </span>
       </div>
       <div className={styles.hint}>
-        编辑技能请修改对应 SKILL.md 文件,保存后点右上 ⟳ 即生效。
+        编辑技能请修改对应 SKILL.md 文件,保存后点击右上角的重载按钮使配置生效。
       </div>
     </div>
   )
@@ -1087,7 +1091,7 @@ function AgentDetail({
         </div>
       )}
       <div className={styles.hint}>
-        修改定义请编辑对应 Markdown 文件,或复制一份自定义,保存后点右上 ⟳ 即生效。
+        修改定义请编辑对应 Markdown 文件,或复制一份自定义,保存后点击右上角的重载按钮使配置生效。
       </div>
     </div>
   )
@@ -1189,7 +1193,7 @@ function AgentEditForm({
       </button>
       <div className={styles.detailTitle}>{isNew ? '新建子 Agent' : `编辑 · ${initial!.agent_type}`}</div>
       <div className={styles.formCard}>
-        <div className={styles.formScope}>作用域: {scope === 'project' ? '项目' : '用户'}</div>
+        <div className={styles.formScope}>保存位置 · {scope === 'project' ? '项目' : '用户'}</div>
         <div className={styles.fieldRow}>
           <div>
             <label className={styles.fieldLabel}>名称</label>
@@ -1294,7 +1298,7 @@ function AgentEditForm({
         </div>
       </div>
       <div className={styles.hint}>
-        保存写入当前作用域的 `.archcode/agents/&lt;名称&gt;.md`;与内置定义同名会遮蔽内置版本。
+        同名的自定义代理会覆盖内置版本。保存后点击右上角的重载按钮使配置生效。
       </div>
     </div>
   )
@@ -1325,7 +1329,41 @@ const HOOK_MAIN_FIELD: Record<string, string> = {
   agent: 'prompt',
 }
 
-/** 新建/编辑 hook:保存走 settings PUT(config.yaml hooks 键,重启生效)。 */
+function HookRow({ hook, index, edit }: { hook: Record<string, unknown>; index: number; edit: () => void }) {
+  const action = (hook.action ?? {}) as Record<string, unknown>
+  const type = String(action.type ?? '')
+  const body = String(action[HOOK_MAIN_FIELD[type]] ?? '')
+  const [expanded, setExpanded] = useState(false)
+  const [feedback, setFeedback] = useState('')
+  const name = String(hook.id || '钩子 ' + (index + 1))
+  return (
+    <div className={styles.hook}>
+      <button className={styles.hookHeader} onClick={edit}>
+        <span className={styles.rowTitle}>{name}</span>
+        <span className={styles.spring} />
+        {!!hook.reject && <span className={styles.tag} data-status="failed">拒绝执行</span>}
+        {!!hook.once && <span className={styles.tag}>仅一次</span>}
+        {!!hook.async && <span className={styles.tag}>异步</span>}
+        <ChevronRight size={15} />
+      </button>
+      <button className={styles.ruleDetail} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        <span>{HOOK_EXECUTORS.find(([key]) => key === type)?.[1] || type}</span><code>{body}</code>
+        <span>触发条件</span><code>{String(hook.if || '总是触发')}</code>
+      </button>
+      <div className={styles.hookTools}>
+        <button onClick={() => setExpanded(!expanded)}>{expanded ? '收起' : '展开详情'}</button>
+        <button onClick={async () => {
+          try {
+            await navigator.clipboard.writeText([body, hook.if].filter(Boolean).join('\n'))
+            setFeedback('已复制')
+          } catch { setFeedback('复制失败') }
+        }}>{feedback || '复制内容与条件'}</button>
+        <button className={styles.inlineAction} onClick={edit}>编辑</button>
+      </div>
+    </div>
+  )
+}
+
 function HookEditForm({
   hooks,
   editing,
@@ -1352,10 +1390,14 @@ function HookEditForm({
   const [once, setOnce] = useState(Boolean(orig['once']))
   const [asyncExec, setAsyncExec] = useState(Boolean(orig['async']))
   const [timeout, setTimeoutSec] = useState(String(origAction['timeout'] ?? 60))
-  const [error, setError] = useState('')
+  const [name, setName] = useState(String(orig.id ?? ''))
+  const error = name.trim() && hooks.some((h, index) => index !== editing && h.id === name.trim())
+    ? '已有同名钩子' : !mainValue.trim() ? '请填写操作内容' :
+    actionType === 'http' && !validAddress(mainValue) ? '请输入 HTTP 或 HTTPS 地址' :
+    !/^[1-9]\d*$/.test(timeout) ? '超时必须为正整数' : ''
   const gate = HOOK_GATE_EVENTS.has(event)
   const mainField = HOOK_MAIN_FIELD[actionType]
-  const canSave = mainValue.trim() !== ''
+  const canSave = !error
 
   const switchEvent = (next: string) => {
     setEvent(next)
@@ -1371,13 +1413,14 @@ function HookEditForm({
   const save = () => {
     if (!canSave) return
     const action: Record<string, unknown> = {
-      ...origAction,
+      ...(origAction.type === actionType ? origAction : {}),
       type: actionType,
       [mainField]: mainValue.trim(),
       timeout: parseInt(timeout, 10) || 60,
     }
     const entry: Record<string, unknown> = { ...orig, event, action }
-    if (isNew) delete entry['id']
+    if (name.trim()) entry.id = name.trim()
+    else delete entry.id
     if (condition.trim()) entry['if'] = condition.trim()
     else delete entry['if']
     if (reject) entry['reject'] = true
@@ -1400,7 +1443,10 @@ function HookEditForm({
       </button>
       <div className={styles.detailTitle}>{isNew ? '新建钩子' : `编辑 · ${String(orig['id'] ?? event)}`}</div>
       <div className={styles.formCard}>
-        <div className={styles.formScope}>作用域: {scope === 'project' ? '项目' : '用户'}</div>
+        <div className={styles.formScope}>保存位置 · {scope === 'project' ? '项目' : '用户'}</div>
+        <label className={styles.fieldLabel}>名称
+          <input className={styles.input} value={name} placeholder="可选，例如 auto-format" onChange={e => setName(e.target.value)} />
+        </label>
         <div className={styles.fieldRow}>
           <div>
             <label className={styles.fieldLabel}>事件</label>
@@ -1454,7 +1500,7 @@ function HookEditForm({
         <label className={styles.fieldLabel}>条件(if 表达式,可选)</label>
         <input
           className={styles.input}
-          placeholder={`例如 tool_name == 'Bash',留空 = 总是触发`}
+          placeholder={`例如 tool == "Bash"，留空则总是触发`}
           value={condition}
           onChange={(e) => setCondition(e.target.value)}
         />
@@ -1494,6 +1540,9 @@ function HookEditForm({
         </div>
         {error && <div className={styles.errorText}>{error}</div>}
         <div className={styles.editActions}>
+          {!isNew && <button className={styles.deleteBtn} onClick={() => {
+            if (window.confirm('确定删除此钩子吗？')) onSave(hooks.filter((_, i) => i !== editing))
+          }}>删除</button>}
           <span className={styles.spring} />
           <button type="button" className={styles.cancelBtn} onClick={onBack}>
             取消
@@ -1509,9 +1558,73 @@ function HookEditForm({
         </div>
       </div>
       <div className={styles.hint}>
-        保存写入当前作用域 config.yaml 的 hooks 列表(仅本作用域条目,不合并其他层);重启 ArchCode
-        后生效。
+        保存仅更新当前作用域的 hooks 列表。点击右上角的重载按钮使配置生效。
       </div>
     </div>
+  )
+}
+
+function AppearanceSection() {
+  const [prefs, setPrefs] = useState(getAppearance)
+  const [saved, setSaved] = useState(true)
+  function update(change: Partial<Appearance>) {
+    const next = { ...prefs, ...change }
+    setPrefs(next)
+    setSaved(setAppearance(next))
+  }
+
+  return (
+    <>
+      <div className={styles.themes}>
+        {([['light', '浅色'], ['dark', '深色'], ['system', '跟随系统']] as const).map(([id, name]) => (
+          <button key={id} aria-pressed={prefs.theme === id} onClick={() => update({ theme: id })}>
+            <span aria-hidden className={styles.preview} data-preview={id}>
+              <i /><i /><i />
+            </span>
+            <span>{name} {prefs.theme === id && <Check size={15} />}</span>
+          </button>
+        ))}
+      </div>
+      <div className={styles.prefRow}>
+        强调色
+        <div className={styles.swatches}>
+          {(Object.keys(accents) as Array<Appearance['accent']>).map(accent => (
+            <button key={accent} title={accents[accent][0]} aria-label={accents[accent][0]}
+              aria-pressed={prefs.accent === accent} style={{ background: accents[accent][2] }}
+              onClick={() => update({ accent })}>
+              {prefs.accent === accent && <Check size={14} strokeWidth={3} />}
+            </button>
+          ))}
+        </div>
+      </div>
+      {([['fontSize', '界面字号', [14, 15, 16, 17, 18]], ['codeSize', '代码字号', [12, 13, 14, 15, 16, 17, 18]]] as const).map(([key, label, sizes]) => (
+        <label key={key} className={styles.prefRow}>{label}
+          <select value={prefs[key]} onChange={e => update({ [key]: Number(e.target.value) })}>
+            {sizes.map(size => <option key={size} value={size}>{size} px</option>)}
+          </select>
+        </label>
+      ))}
+      <label className={styles.prefRow}>代码字体
+        <select value={prefs.codeFont} onChange={e => update({ codeFont: e.target.value as Appearance['codeFont'] })}>
+          {Object.entries(codeFonts).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
+        </select>
+      </label>
+      <div className={styles.sample}><code><span>const</span> project = "ArchCode"</code></div>
+      <div className={styles.prefRow}>界面密度
+        <div className={styles.segment}>
+          {(['normal', 'compact'] as const).map(density => (
+            <button key={density} aria-pressed={prefs.density === density} onClick={() => update({ density })}>
+              {density === 'normal' ? '舒适' : '紧凑'}
+            </button>
+          ))}
+        </div>
+      </div>
+      <label className={styles.prefRow}>减少动态效果
+        <input type="checkbox" role="switch" checked={prefs.motion === 'reduced'}
+          onChange={e => update({ motion: e.target.checked ? 'reduced' : 'auto' })} />
+      </label>
+      {!saved && <div role="status" className={styles.errorText}>无法写入浏览器存储，本次更改仅在当前页面生效。</div>}
+      <button className={styles.reset} onClick={() => update(defaults)}>恢复默认外观</button>
+    </>
   )
 }

@@ -3,6 +3,7 @@
   display: flex;
   flex-direction: column;
   height: 100%;
+  container-type: inline-size;
   min-height: 0;
   background: var(--ac-bg-panel);
   border-left: 0.5px solid var(--ac-border-l1);
@@ -13,12 +14,23 @@
   display: flex;
   align-items: center;
   gap: 2px;
-  height: 46px;
+  height: 52px;
   padding: 0 8px;
   border-bottom: 0.5px solid var(--ac-border-l1);
 }
 
+.tabs {
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--ac-border-l1);
+  gap: 4px;
+  display: flex;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
 .chip {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -36,9 +48,9 @@
   background: var(--ac-bg-hover);
 }
 
-.chipActive {
-  background: var(--ac-brand-soft);
-  color: var(--ac-brand-ink);
+.chip[aria-pressed='true'], .chip[data-active] {
+  background: var(--ac-bg-active);
+  color: var(--ac-label-primary);
 }
 
 .chipName {
@@ -97,4 +109,40 @@
   flex: 1;
   min-height: 0;
   overflow: hidden;
+}
+
+.changes {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px;
+  font-size: var(--ac-font-size-secondary);
+}
+.empty {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 40px 10px;
+  text-align: center;
+  color: var(--ac-label-tertiary);
+}
+.empty strong { color: var(--ac-label-secondary); }
+.caption {
+  padding: 4px 2px 12px;
+  font-size: var(--ac-font-size-caption);
+  color: var(--ac-label-tertiary);
+}
+.changes details { border-top: 1px solid var(--ac-border-l1); }
+.changes summary {
+  padding: 12px 4px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  font-family: var(--ac-font-code);
+}
+.changes summary:hover { color: var(--ac-brand-ink); }
+
+@container (width < 334px) {
+  .strip .chip { padding: 0 5px; gap: 4px; }
+}
+@container (width < 285px) {
+  .strip .chip svg { display: none; }
 }

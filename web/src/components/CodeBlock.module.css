@@ -1,9 +1,53 @@
+.frame {
+  min-width: 0;
+  margin: 14px 0;
+  overflow: hidden;
+  border: 1px solid var(--ac-border-l1);
+  border-radius: var(--ac-radius-xl);
+  background: var(--ac-bg-code);
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px 4px 14px;
+  border-bottom: 1px solid var(--ac-border-l1);
+  background: var(--ac-bg-layer-1);
+  font: var(--ac-code-size) var(--ac-font-code);
+  color: var(--ac-label-secondary);
+}
+
+.copy {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  color: var(--ac-label-tertiary);
+  border-radius: var(--ac-radius-sm);
+  transition: background var(--ac-dur-fast), color var(--ac-dur-fast);
+}
+
+.copy:hover {
+  background: var(--ac-bg-hover);
+  color: var(--ac-label-primary);
+}
+
+.copy[data-copied] {
+  color: var(--ac-state-success);
+}
+
+.frame .pre {
+  padding-inline: 14px;
+}
+
 /* Prism 代码块:主题配色来自内联 style,这里只管布局与行号槽。 */
 .pre {
   margin: 0;
   padding: 14px 0;
   overflow: auto;
-  font-size: var(--ac-font-size-caption);
+  font: var(--ac-code-size) var(--ac-font-code);
   line-height: 1.65;
   border-radius: var(--ac-radius-xl);
 }

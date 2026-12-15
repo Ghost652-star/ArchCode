@@ -1,10 +1,12 @@
-import { useState } from 'react'
+import { Activity, Check, ChevronDown, Plug, Bot, FilePenLine, FileText, ListChecks, Search, Terminal, Wrench } from 'lucide-react'
+import { createContext, memo, useContext, useLayoutEffect, useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import type { Item } from '../types'
 import { fmtTokens } from '../format'
-import CodeBlock from './CodeBlock'
+import CodeBlock, { CopyButton } from './CodeBlock'
 import DiffBlock, { extractDiff } from './DiffBlock'
+import { groupTurns, sameBlock, sameItem, timelineRows, type Block } from './timeline'
 import styles from './ChatItems.module.css'
 
 /** 最近一个已完成段落的首行(流式摘要:答案未完成时取最后一段开头做预览)。 */
@@ -39,84 +41,47 @@ function fmtTime(ts?: number): string {
 
 /** 轮次用时:秒 / 分秒(§13-A2)。 */
 function fmtElapsed(ms: number): string {
+  if (ms < 1000) return '<1s'
   const s = Math.round(ms / 1000)
   if (s < 60) return `${s}s`
   return `${Math.floor(s / 60)}分${s % 60}秒`
 }
 
-export function ChatItems({ items, runStart }: { items: Item[]; runStart?: number }) {
-  return (
-    <>
-      {groupTurns(items).map((block, index) => (
-        <BlockView key={index} block={block} runStart={runStart} />
-      ))}
-    </>
-  )
+interface FileActions {
+  workspace: string
+  onOpenFile: (path: string) => void
 }
 
-/** ── 轮次分组(§过程流容器):user/notice/modelSwitch/error 独立成块,
- *  其余(思考/工具/assistant/压缩)归入轮次组,turnEnd 闭合并供出用时。 ── */
-type Block =
-  | { kind: 'single'; item: Item }
-  | {
-      kind: 'turn'
-      running: boolean
-      closed: boolean
-      elapsed?: number
-      steps?: number
-      tokens?: number
-      body: Item[]
-      final?: Extract<Item, { kind: 'assistant' }>
-    }
+const FileContext = createContext<FileActions | null>(null)
 
-function groupTurns(items: Item[]): Block[] {
-  const blocks: Block[] = []
-  let cur: Extract<Block, { kind: 'turn' }> | null = null
-  const flush = () => {
-    if (cur && cur.body.length + (cur.final ? 1 : 0) > 0) blocks.push(cur)
-    cur = null
-  }
-  for (const item of items) {
-    if (
-      item.kind === 'user' ||
-      item.kind === 'notice' ||
-      item.kind === 'modelSwitch' ||
-      item.kind === 'error'
-    ) {
-      flush()
-      blocks.push({ kind: 'single', item })
-      continue
-    }
-    if (item.kind === 'turnEnd') {
-      if (cur) {
-        cur.closed = true
-        cur.running = false
-        cur.elapsed = item.elapsed
-        cur.steps = item.steps
-        cur.tokens = item.tokens
-      }
-      flush()
-      continue
-    }
-    if (cur === null) {
-      cur = { kind: 'turn', running: false, closed: false, body: [] }
-    }
-    if (item.kind === 'assistant') {
-      // assistant 先挂 final;后续再来 assistant(多段文本)时把旧的挪回 body
-      if (cur.final) cur.body.push(cur.final)
-      cur.final = item
-    } else {
-      cur.body.push(item)
-    }
-  }
-  flush()
-  // running 判定:组内任何条目仍在流式 → 整组实时展开
-  for (const b of blocks) {
-    if (b.kind !== 'turn') continue
-    b.running = b.body.some((i) => i.kind === 'reasoning' || i.kind === 'tool' ? i.running : false) ||
-      (b.final?.running ?? false)
-  }
-  return blocks
+function relativeFilePath(raw: string, workspace: string): string | null {
+  if (!workspace) return null
+  const root = workspace.replaceAll('\\', '/').replace(/\/+$/, '') + '/'
+  const path = raw.replaceAll('\\', '/')
+  const windows = /^[a-z]:\//i.test(root) || root.startsWith('//')
+  const underRoot = windows ? path.toLowerCase().startsWith(root.toLowerCase()) : path.startsWith(root)
+  const relative = underRoot ? path.slice(root.length) : path
+  if (relative.startsWith('/') || relative.includes(':') || relative.split('/').includes('..')) return null
+  return relative.split('/').filter((part) => part && part !== '.').join('/') || null
+}
+
+export function ChatItems({ items, runStart, running = false, workspace, onOpenFile }:
+  FileActions & { items: Item[]; runStart?: number; running?: boolean }) {
+  const opener = useRef(onOpenFile)
+  useLayoutEffect(() => { opener.current = onOpenFile }, [onOpenFile])
+  const files = useMemo(() => ({ workspace, onOpenFile: (path: string) => opener.current(path) }), [workspace])
+  const blocks = groupTurns(items, running)
+  const previous = useRef({ items, length: blocks.length })
+  useEffect(() => { previous.current = { items, length: blocks.length } })
+  return (
+    <FileContext.Provider value={files}>
+      {blocks.map((block, index) => (
+        <BlockView key={index} block={block}
+          entering={running && previous.current.items === items && index >= previous.current.length}
+          runStart={block.kind === 'turn' && block.running ? runStart : undefined} />
+      ))}
+    </FileContext.Provider>
+  )
 }
 
 /** 轮次内的文件变更统计(编辑/写入类工具,从 output 的 diff 统计增删行)。 */
@@ -125,24 +90,84 @@ function turnFileStats(body: Item[]): { files: number; added: number; removed: n
   let removed = 0
   const files = new Set<string>()
   for (const item of body) {
-    if (item.kind !== 'tool' || item.isError) continue
+    if (item.kind !== 'tool' || item.isError || item.running) continue
     if (item.toolName !== 'EditFile' && item.toolName !== 'WriteFile') continue
     const path = typeof item.args['file_path'] === 'string' ? item.args['file_path'] : ''
     if (path) files.add(path)
-    const { diff } = extractDiff(item.output)
-    if (!diff) continue
-    for (const line of diff.split('\n')) {
-      if (line.startsWith('+') && !line.startsWith('+++')) added += 1
-      else if (line.startsWith('-') && !line.startsWith('---')) removed += 1
+    const stat = toolDiffStat(item)
+    if (stat) {
+      added += stat.added
+      removed += stat.removed
     }
   }
   return { files: files.size, added, removed }
 }
 
-function BlockView({ block, runStart }: { block: Block; runStart?: number }) {
-  if (block.kind === 'single') return <ItemView item={block.item} />
-  return <TurnBlock group={block} runStart={runStart} />
+const BlockView = memo(function BlockView({ block, runStart, entering }: {
+  block: Block; runStart?: number; entering: boolean
+}) {
+  const animate = useRef(entering)
+  return (
+    <div className={animate.current ? styles.enter : undefined}>
+      {block.kind === 'single' ? <ItemView item={block.item} /> : <TurnBlock group={block} runStart={runStart} />}
+    </div>
+  )
+}, (a, b) => a.runStart === b.runStart && sameBlock(a.block, b.block))
+
+function LiveDuration({ start }: { start: number }) {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const id = setInterval(() => setNow(Date.now()), 1000)
+    return () => clearInterval(id)
+  }, [])
+  return <span className={styles.duration}>{fmtElapsed(now - start)}</span>
 }
+
+// 折叠动画结束后卸载详情，避免历史会话预渲染全部代码与 Diff。
+function Fold({ open, children }: { open: boolean; children: React.ReactNode }) {
+  const [retained, setRetained] = useState(false)
+  const mounted = useRef(false)
+  useEffect(() => { mounted.current = true }, [])
+  const shell = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => { if (shell.current) shell.current.inert = !open }, [open])
+  useEffect(() => {
+    if (open) {
+      setRetained(true)
+      return
+    }
+    if (!retained) return
+    const timer = setTimeout(() => setRetained(false), 210)
+    return () => clearTimeout(timer)
+  }, [open, retained])
+  if (!open && !retained) return null
+  return <div ref={shell} className={styles.fold} data-animate={mounted.current || undefined} data-open={open || undefined} aria-hidden={!open}>
+    <div>{children}</div>
+  </div>
+}
+
+const StepRow = memo(function StepRow({ row, pin }: { row: Item[]; pin: (toolId: string, open: boolean) => void }) {
+  const [open, setOpen] = useState(false)
+  const first = row[0]
+  if (first.kind !== 'tool') return <ItemView item={first} />
+  if (row.length < 2) return <ToolCallRow item={first} pin={pin} />
+  const label = first.toolName === 'ReadFile' ? '读取' : '搜索'
+  return (
+    <div>
+      <button className={styles.toolRow} onClick={() => setOpen(!open)} aria-expanded={open}>
+        {toolIcon(first.toolName)}
+        <span className={styles.toolName}>已{label} {row.length} 次</span>
+        <span className={styles.toolArgs}>{row.map(item =>
+          item.kind === 'tool' && (item.toolName === 'ReadFile'
+            ? filePathParts(String(item.args.file_path ?? '')).base : item.args.pattern)
+        ).filter(Boolean).join('、')}</span>
+        <ChevronDown size={12} className={styles.toolChevron} data-open={open || undefined} />
+      </button>
+      {open && <div className={styles.batch}>
+        {row.map((item, i) => <ItemView key={i} item={item} />)}
+      </div>}
+    </div>
+  )
+}, (a, b) => a.row.length === b.row.length && a.row.every((item, i) => sameItem(item, b.row[i])))
 
 /** 轮次容器(参考形态:头部"已工作 Xs"可折叠,过程项挂在左缘竖线上,正文在外)。 */
 function TurnBlock({
@@ -152,54 +177,79 @@ function TurnBlock({
   group: Extract<Block, { kind: 'turn' }>
   runStart?: number
 }) {
-  const [expanded, setExpanded] = useState(false)
-  const showBody = group.running || expanded
+  const [expanded, setExpanded] = useState<boolean>()
+  // 用户展开的单条工具在后续事件到来时仍保留独立展示。
+  const [pinned, setPinned] = useState(() => new Set<string>())
+  const pin = (id: string, open: boolean) => setPinned(prev => {
+    const next = new Set(prev)
+    if (open) next.add(id)
+    else next.delete(id)
+    return next
+  })
+  const failed = group.body.some((item) =>
+    (item.kind === 'tool' && item.isError) || (item.kind === 'compact' && item.state === 'failed')
+  )
+  const showBody = expanded ?? (group.running || failed)
   const stats = turnFileStats(group.body)
+  const partial = group.body.some((item) =>
+    item.kind === 'tool' && (item.toolName === 'EditFile' || item.toolName === 'WriteFile') &&
+    item.output.includes('... (diff truncated,')
+  )
   const headParts: string[] = []
   if (group.running) {
-    headParts.push(runStart ? `已工作 ${fmtElapsed(Date.now() - runStart)}` : '工作中…')
+    const current = group.body.find(item => item.kind === 'tool' && item.running)
+    headParts.push(current?.kind === 'tool' ? '正在执行 ' + (TOOL_VERBS[current.toolName] ?? current.toolName)
+      : group.final?.running ? '正在回复' : '执行中')
   } else if (group.elapsed) {
     headParts.push(`已工作 ${fmtElapsed(group.elapsed)}`)
   } else {
     headParts.push('已完成')
   }
   const toolCount = group.body.filter((i) => i.kind === 'tool').length
+  if (failed) headParts.push('有失败记录')
   if (toolCount > 0) headParts.push(`${toolCount} 次工具调用`)
   return (
     <div className={styles.turnRoot} data-running={group.running || undefined}>
-      <button
-        type="button"
-        className={styles.turnHead}
-        onClick={() => setExpanded((v) => !v)}
-      >
-        {group.running && <span className={styles.toolSpinner} />}
-        <span className={styles.turnHeadText}>{headParts.join(' · ')}</span>
-        {stats.files > 0 && (
-          <span className={styles.turnHeadStats}>
-            {stats.files} 个文件
-            <span className={styles.statAdd}> +{stats.added}</span>
-            <span className={styles.statDel}> -{stats.removed}</span>
-          </span>
-        )}
-        <svg
-          className={styles.toolChevron}
-          width={11}
-          height={11}
-          viewBox="0 0 16 16"
-          fill="none"
-          aria-hidden
-          data-open={showBody || undefined}
+      {group.body.length > 0 && (
+        <button
+          type="button"
+          className={styles.turnHead}
+          aria-expanded={showBody}
+          onClick={() => setExpanded(!showBody)}
         >
-          <path d="M3 6l5 5 5-5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-        </svg>
-      </button>
-      {showBody && (
+          {group.running ? <span className={styles.toolSpinner} /> : <Activity size={15} aria-hidden />}
+          <span className={styles.turnHeadText}>{headParts.join(' · ')}</span>
+          {group.running && !!runStart && <LiveDuration start={runStart} />}
+          {stats.files > 0 && (
+            <span className={styles.turnHeadStats}>
+              {stats.files} 个文件{partial && ' · 部分'}
+              <span className={styles.statAdd}> +{stats.added}</span>
+              <span className={styles.statDel}> -{stats.removed}</span>
+            </span>
+          )}
+          <svg
+            className={styles.toolChevron}
+            width={11}
+            height={11}
+            viewBox="0 0 16 16"
+            fill="none"
+            aria-hidden
+            data-open={showBody || undefined}
+          >
+            <path d="M3 6l5 5 5-5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+          </svg>
+        </button>
+      )}
+      {showBody && group.body.length > 0 && group.tokens != null && group.tokens > 0 && (
+        <div className={styles.metrics}>{group.steps ? `${group.steps} 步 · ` : ''}{fmtTokens(group.tokens)} tokens</div>
+      )}
+      <Fold open={showBody && group.body.length > 0}>
         <div className={styles.turnBody}>
-          {group.body.map((item, i) => (
-            <ItemView key={i} item={item} />
+          {timelineRows(group.body, pinned).map((row, i) => (
+            <StepRow key={row[0].kind === 'tool' ? row[0].toolId || i : i} row={row} pin={pin} />
           ))}
         </div>
-      )}
+      </Fold>
       {group.final && (
         <div className={styles.turnFinal}>
           <ItemView item={group.final} />
@@ -284,6 +334,7 @@ function ReasoningRow({
       <button
         type="button"
         className={styles.reasoningRow}
+        aria-expanded={expanded}
         data-state={running ? 'running' : 'ok'}
         onClick={() => setExpanded((v) => !v)}
       >
@@ -355,7 +406,8 @@ function CompactCard({ item }: { item: Extract<Item, { kind: 'compact' }> }) {
         type="button"
         className={styles.compactRow}
         onClick={() => hasDetail && setExpanded((v) => !v)}
-        disabled={item.state === 'running'}
+        disabled={!hasDetail}
+        aria-expanded={hasDetail ? expanded : undefined}
       >
         {item.state === 'running' ? (
           <span className={styles.toolSpinner} />
@@ -424,39 +476,6 @@ function renderUserText(text: string) {
   )
 }
 
-/** 复制按钮:悬停浮现,点击写入剪贴板,短暂显示成功态。 */
-function CopyButton({ text, className }: { text: string; className?: string }) {
-  const [copied, setCopied] = useState(false)
-  return (
-    <button
-      type="button"
-      className={`${styles.copyBtn} ${className ?? ''}`}
-      data-copied={copied || undefined}
-      title={copied ? '已复制' : '复制'}
-      onClick={async () => {
-        try {
-          await navigator.clipboard.writeText(text)
-          setCopied(true)
-          window.setTimeout(() => setCopied(false), 1500)
-        } catch {
-          /* 剪贴板不可用(权限/非安全上下文)时静默 */
-        }
-      }}
-    >
-      {copied ? (
-        <svg width={13} height={13} viewBox="0 0 16 16" fill="none" aria-hidden>
-          <path d="M3 8.5l3.5 3.5L13 5" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
-        </svg>
-      ) : (
-        <svg width={13} height={13} viewBox="0 0 16 16" fill="none" aria-hidden>
-          <rect x="5.5" y="5.5" width="8" height="8" rx="1.5" stroke="currentColor" strokeWidth="1.2" />
-          <path d="M10.5 5.5V4a1.5 1.5 0 0 0-1.5-1.5H4A1.5 1.5 0 0 0 2.5 4v5A1.5 1.5 0 0 0 4 10.5h1.5" stroke="currentColor" strokeWidth="1.2" fill="none" />
-        </svg>
-      )}
-    </button>
-  )
-}
-
 /** 工具动词映射:过程行用动作词而非英文工具名(观感对齐参考形态)。 */
 const TOOL_VERBS: Record<string, string> = {
   Bash: '终端',
@@ -473,62 +492,19 @@ const TOOL_VERBS: Record<string, string> = {
 }
 
 /** 工具行行首小图标(按类别:读/搜=放大镜,写/编=铅笔,Bash=终端,Agent=机器人)。 */
-function toolIcon(name: string): JSX.Element {
-  const stroke = 'currentColor'
-  const common = { width: 13, height: 13, viewBox: '0 0 16 16', fill: 'none', 'aria-hidden': true as const }
-  switch (name) {
-    case 'ReadFile':
-    case 'Grep':
-    case 'Glob':
-      return (
-        <svg {...common}>
-          <circle cx="7" cy="7" r="4.5" stroke={stroke} strokeWidth="1.3" />
-          <path d="M10.5 10.5L14 14" stroke={stroke} strokeWidth="1.3" strokeLinecap="round" />
-        </svg>
-      )
-    case 'WriteFile':
-    case 'EditFile':
-      return (
-        <svg {...common}>
-          <path d="M11.3 2.2l2.5 2.5L5 13.5l-3 .8.8-3 8.5-8.5z" stroke={stroke} strokeWidth="1.2" strokeLinejoin="round" />
-        </svg>
-      )
-    case 'Bash':
-      return (
-        <svg {...common}>
-          <rect x="1.8" y="2.8" width="12.4" height="10.4" rx="1.6" stroke={stroke} strokeWidth="1.2" />
-          <path d="M4.5 6.5L6.8 8.5L4.5 10.5M8.5 11h3" stroke={stroke} strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
-        </svg>
-      )
-    case 'Agent':
-      return (
-        <svg {...common}>
-          <rect x="3" y="5" width="10" height="8" rx="2" stroke={stroke} strokeWidth="1.2" />
-          <path d="M8 5V2.8M5.8 8.6h.01M10.2 8.6h.01M6 10.5h4" stroke={stroke} strokeWidth="1.2" strokeLinecap="round" />
-        </svg>
-      )
-    case 'TodoWrite':
-    case 'TaskList':
-    case 'TaskGet':
-      return (
-        <svg {...common}>
-          <path d="M3 4.5h10M3 8h10M3 11.5h6" stroke={stroke} strokeWidth="1.3" strokeLinecap="round" />
-        </svg>
-      )
-    default:
-      return (
-        <svg {...common}>
-          <rect x="3" y="3" width="10" height="10" rx="2" stroke={stroke} strokeWidth="1.2" />
-        </svg>
-      )
-  }
+function toolIcon(name: string) {
+  const Icon = ({
+    ReadFile: FileText, Grep: Search, Glob: Search, EditFile: FilePenLine, WriteFile: FilePenLine,
+    Agent: Bot, Bash: Terminal, TodoWrite: ListChecks, TaskList: ListChecks, TaskGet: ListChecks,
+  } as Record<string, typeof Wrench>)[name] ?? Wrench
+  return <Icon size={15} aria-hidden />
 }
 
 /** 文件路径双色:文件名亮,目录弱(对齐参考形态)。 */
 function filePathParts(raw: string): { dir: string; base: string } {
   const norm = raw.replaceAll('\\', '/')
-  const cut = Math.max(norm.lastIndexOf('/'), 0)
-  return { dir: norm.slice(0, cut), base: norm.slice(cut + 1) || raw }
+  const cut = norm.lastIndexOf('/')
+  return { dir: cut > 0 ? norm.slice(0, cut) : '', base: norm.slice(cut + 1) || raw }
 }
 
 /** 单工具的增删统计(编辑/写入类,从 output 的 diff 统计;无 diff 返回 null)。 */
@@ -538,9 +514,9 @@ function toolDiffStat(item: Extract<Item, { kind: 'tool' }>): { added: number; r
   if (!diff) return null
   let added = 0
   let removed = 0
-  for (const line of diff.split('\n')) {
-    if (line.startsWith('+') && !line.startsWith('+++')) added += 1
-    else if (line.startsWith('-') && !line.startsWith('---')) removed += 1
+  for (const line of diff.split('\n').slice(2)) {
+    if (line.startsWith('+')) added += 1
+    else if (line.startsWith('-')) removed += 1
   }
   return { added, removed }
 }
@@ -558,13 +534,22 @@ function toolSummary(item: Extract<Item, { kind: 'tool' }>): string {
     case 'EditFile':
       return s(a.file_path)
     case 'Grep':
-      return s(a.pattern) + (a.path ? ` in ${s(a.path)}` : '')
-    case 'Glob':
-      return s(a.pattern)
+    case 'Glob': {
+      const query = s(a.pattern) + (a.path ? ' · ' + s(a.path) : '')
+      if (!item.output || item.isError || item.running) return query
+      if (['No matches found.', 'No files matched the pattern.'].includes(item.output)) return query + ' · 无匹配'
+      const count = item.output.trimEnd().split('\n').length
+      return query + ' · ' + count + (item.toolName === 'Grep' ? ' 行结果' : ' 个文件')
+    }
     case 'Agent':
       return s(a.name) || s(a.description) || 'subagent'
     case 'TodoWrite': {
-      const todos = Array.isArray(a.todos) ? (a.todos as unknown[]) : []
+      const todos = Array.isArray(a.todos) ? a.todos : []
+      if (todos.length) {
+        const active = todos.find(t => t?.status === 'in_progress')
+        return [todos.filter(t => t?.status === 'completed').length + '/' + todos.length + ' 完成',
+          active?.content].filter(Boolean).join(' · ')
+      }
       return `${todos.length} 项`
     }
     default: {
@@ -576,13 +561,23 @@ function toolSummary(item: Extract<Item, { kind: 'tool' }>): string {
   }
 }
 
-function ToolCallRow({
-  item,
-}: {
+function readRange(item: Extract<Item, { kind: 'tool' }>) {
+  const start = Number(item.args.offset ?? 0) + 1
+  if (item.isError || !Number.isFinite(start)) return ''
+  if (item.running) return ' · 从第 ' + start + ' 行'
+  const first = /^(\d+)\t/.exec(item.output)
+  if (!first) return ''
+  const end = item.output.slice(item.output.lastIndexOf('\n') + 1).match(/^(\d+)\t/)
+  return ' · L' + first[1] + (end && end[1] !== first[1] ? '–' + end[1] : '')
+}
+
+function ToolCallRow({ item, pin }: {
   item: Extract<Item, { kind: 'tool' }>
+  pin?: (toolId: string, open: boolean) => void
 }) {
-  const [expanded, setExpanded] = useState(false)
-  const summary = toolSummary(item)
+  const [choice, setExpanded] = useState<boolean>()
+  const expanded = choice ?? item.isError
+  const summary = item.toolName.startsWith('mcp_') ? '' : toolSummary(item)
   // 文件修改类工具:output 自带统一 diff 段,展开时用 DiffBlock 渲染
   const showDiff = item.toolName === 'EditFile' || item.toolName === 'WriteFile'
   const { summary: outputHead, diff } = showDiff
@@ -597,31 +592,54 @@ function ToolCallRow({
       ? (item.args['file_path'] as string)
       : null
   const stat = toolDiffStat(item)
-  const verb = TOOL_VERBS[item.toolName] ?? item.toolName
+  const command = item.toolName === 'Bash' && typeof item.args.command === 'string' ? item.args.command : null
+  const files = useContext(FileContext)
+  const relative = pathArg && files ? relativeFilePath(pathArg, files.workspace) : null
+  const mcp = item.toolName.startsWith('mcp_')
+  const verb = mcp ? 'MCP' : TOOL_VERBS[item.toolName] ?? item.toolName
   return (
-    <div className={styles.toolRoot}>
-      <button
-        type="button"
+    <div className={styles.toolRoot} data-active={item.running || undefined}>
+      <div
         className={styles.toolRow}
+        data-error={item.isError || undefined}
+        data-open={expanded || undefined}
         data-running={item.running || undefined}
-        onClick={() => setExpanded((v) => !v)}
       >
-        <span className={styles.toolIcon}>{toolIcon(item.toolName)}</span>
-        <span className={styles.toolName}>{verb}</span>
+        <button
+          className={styles.expandTool}
+          aria-label={`${verb}详情`}
+          aria-expanded={expanded}
+          onClick={() => {
+            setExpanded(!expanded)
+            pin?.(item.toolId, !expanded)
+          }}
+        />
+        <span className={styles.toolIcon}>{mcp ? <Plug size={15} /> : toolIcon(item.toolName)}</span>
+        <span className={styles.toolName} title={item.toolName}>{verb}</span>
         {item.running && <span className={styles.toolSpinner} />}
         {pathArg !== null ? (
           (() => {
             const { dir, base } = filePathParts(pathArg)
-            return (
-              <span className={styles.toolArgs}>
+            const label = (
+              <>
                 <span className={styles.fileBase}>{base}</span>
+                {item.toolName === 'ReadFile' && <span className={styles.readRange}>{readRange(item)}</span>}
                 {dir && <span className={styles.fileDir}> {dir}</span>}
-              </span>
+              </>
+            )
+            if (!relative || !files) return <span className={styles.toolArgs}>{label}</span>
+            return (
+              <button className={styles.toolArgs} title={`预览 ${relative}`} onClick={() => files.onOpenFile(relative)}>
+                {label}
+              </button>
             )
           })()
         ) : (
-          <span className={styles.toolArgs}>{summary}</span>
+          <span className={styles.toolArgs} title={mcp ? item.toolName : undefined}>
+            {mcp ? item.toolName.slice(4) : summary}
+          </span>
         )}
+        {diff?.includes('... (diff truncated,') && <span className={styles.toolElapsed}>部分</span>}
         {stat && (stat.added > 0 || stat.removed > 0) && (
           <span className={styles.toolDiffStat}>
             {stat.added > 0 && <span className={styles.statAdd}>+{stat.added}</span>}
@@ -631,7 +649,9 @@ function ToolCallRow({
         {item.elapsed !== undefined && item.elapsed > 0 && (
           <span className={styles.toolElapsed}>{item.elapsed.toFixed(1)}s</span>
         )}
-        {item.isError && <span className={styles.toolErrorDot} />}
+        {item.isError ? <span className={styles.toolErrorDot}>失败</span> :
+          !item.running && (item.elapsed != null || item.output) &&
+          <Check className={styles.done} aria-label="完成" size={13} />}
         <svg
           className={styles.toolChevron}
           width={11}
@@ -642,11 +662,16 @@ function ToolCallRow({
         >
           <path d="M3 6l5 5 5-5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
         </svg>
-      </button>
-      {expanded && (
+      </div>
+      <Fold open={expanded}>
         <div className={styles.toolBody}>
-          {Object.entries(item.args).length > 0 && (
-            <pre className={styles.toolPre}>{JSON.stringify(item.args, null, 2)}</pre>
+          {mcp && <div className={styles.toolOutputHead}>{item.toolName}</div>}
+          {command && <ToolText title="命令" text={command} />}
+          {Object.keys(item.args).length > (command ? 1 : 0) && (
+            <details className={styles.args}>
+              <summary>调用参数</summary>
+              <ToolArgs args={item.args} />
+            </details>
           )}
           {diff ? (
             <>
@@ -654,15 +679,32 @@ function ToolCallRow({
               <DiffBlock diff={diff} />
             </>
           ) : (
-            item.output && <pre className={styles.toolPre}>{item.output}</pre>
+            item.output ? <ToolText title={item.isError ? '错误' : '输出'} text={item.output} /> :
+              <div className={styles.toolOutputHead}>{item.running ? '等待输出…' : '无输出'}</div>
           )}
         </div>
-      )}
+      </Fold>
     </div>
   )
 }
 
-export function Markdown({ text }: { text: string }) {
+function ToolArgs({ args }: { args: Record<string, unknown> }) {
+  return <pre className={styles.toolPre}>{JSON.stringify(args, null, 2)}</pre>
+}
+
+function ToolText({ title, text }: { title: string; text: string }) {
+  return (
+    <div className={styles.preview}>
+      <div className={styles.previewHead}>
+        {title}
+        <CopyButton text={text} label={`复制${title}`} />
+      </div>
+      <pre className={styles.toolPre}>{text}</pre>
+    </div>
+  )
+}
+
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return (
     <div className={styles.markdown}>
       <ReactMarkdown
@@ -673,9 +715,9 @@ export function Markdown({ text }: { text: string }) {
           code: (props: { className?: string; children?: React.ReactNode }) => {
             const { className, children } = props
             const match = /language-(\w+)/.exec(className ?? '')
-            if (!match) return <code className={className}>{children}</code>
+            if (!match && !String(children).endsWith('\n')) return <code className={className}>{children}</code>
             return (
-              <CodeBlock code={String(children)} language={match[1]} />
+              <CodeBlock code={String(children)} language={match?.[1]} />
             )
           },
         }}
@@ -684,4 +726,4 @@ export function Markdown({ text }: { text: string }) {
       </ReactMarkdown>
     </div>
   )
-}
+})

@@ -1,31 +1,38 @@
 .overlay {
-  position: fixed;
-  inset: 0;
-  z-index: 100;
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
-  padding: 24px;
+  margin: auto;
+  width: min(520px, calc(100vw - 32px));
+  max-width: none;
+  max-height: none;
+  padding: 0;
+  background: transparent;
+  border: none;
+  color: var(--ac-label-primary);
+  border-radius: var(--ac-radius-2xl);
+  box-shadow: var(--ac-shadow-3);
+}
+
+.overlay::backdrop {
   background: var(--ac-overlay);
   backdrop-filter: blur(5px);
 }
 
 .card {
-  width: min(440px, calc(100vw - 48px));
-  margin-bottom: 96px;
-  padding: 18px;
+  max-height: calc(100dvh - 48px);
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding: 22px;
   border: 0.5px solid var(--ac-border-l2);
-  border-radius: var(--ac-radius-3xl);
+  border-radius: var(--ac-radius-2xl);
   background: var(--ac-bg-menu);
   backdrop-filter: blur(14px);
   box-shadow: var(--ac-shadow-3);
-  animation: ac-dialog-in var(--ac-dur-slow) var(--ac-ease-out);
+  animation: ac-dialog-in 160ms var(--ac-ease-out);
 }
 
 @keyframes ac-dialog-in {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(4px) scale(.985);
   }
 
   to {
@@ -38,24 +45,26 @@
   display: flex;
   align-items: center;
   gap: 8px;
+  font-weight: 600;
+  font-size: var(--ac-font-size);
 }
 
-.badge {
-  flex: none;
-  width: 8px;
-  height: 8px;
-  border-radius: 4px;
-  background: var(--ac-state-warn);
-}
-
-.badge[data-kind='question'] {
-  background: var(--ac-state-brand);
+.header svg {
+  color: var(--ac-brand-ink);
 }
 
 .tool {
+  margin-left: auto;
+  font-family: var(--ac-font-code);
   font-size: var(--ac-font-size-secondary);
   font-weight: 500;
   color: var(--ac-label-primary);
+}
+
+.reason:not(:empty) {
+  padding: 12px;
+  border-radius: var(--ac-radius-md);
+  background: var(--ac-bg-code);
 }
 
 .reason {
@@ -109,13 +118,13 @@
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  margin-top: 12px;
+  margin-top: 20px;
 }
 
 .confirmBtn {
   height: var(--ac-control-lg);
   padding: 0 18px;
-  border-radius: var(--ac-radius-pill);
+  border-radius: var(--ac-radius-md);
   background: var(--ac-brand-500);
   color: #fff;
   font-size: var(--ac-font-size-secondary);
@@ -135,7 +144,7 @@
 .denyBtn {
   height: var(--ac-control-lg);
   padding: 0 18px;
-  border-radius: var(--ac-radius-pill);
+  border-radius: var(--ac-radius-md);
   border: 0.5px solid var(--ac-border-l2);
   background: var(--ac-bg-panel);
   font-size: var(--ac-font-size-secondary);
@@ -149,13 +158,35 @@
   color: var(--ac-label-primary);
 }
 
-.denyBtn:hover {
-  background: var(--ac-bg-hover);
-}
 
 /* 选项描述(AskUserQuestion 的 {label, description}) */
 .optionDesc {
   font-size: var(--ac-font-size-caption);
   font-weight: 400;
   color: var(--ac-label-caption);
+}
+
+.actionInfo {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 6px 14px;
+  margin: 16px 0 8px;
+  font-size: var(--ac-font-size-secondary);
+  line-height: 1.55;
+}
+.actionInfo dt { color: var(--ac-label-tertiary); }
+.actionInfo dd {
+  margin: 0;
+  white-space: pre-wrap;
+  font-family: var(--ac-font-code);
+  unicode-bidi: isolate;
+  user-select: text;
+}
+.warning {
+  color: var(--ac-state-error);
+  margin-top: 12px;
+  padding: 8px 12px;
+  background: color-mix(in srgb, var(--ac-state-error) 9%, transparent);
+  border-radius: 8px;
+  font-size: var(--ac-font-size-secondary);
 }

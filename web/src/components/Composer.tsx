@@ -1,3 +1,4 @@
+import { Plus, ShieldCheck, ChevronDown, ArrowUp, ListPlus } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import { fmtInt, fmtPercent, fmtTokens } from '../format'
@@ -20,7 +21,12 @@ interface Props {
   sessionModel: { provider: string; model: string; override: boolean } | null
   /** 切换成功后同步 App 侧状态(重置项的渲染条件依赖它)。 */
   onSessionModelChange: (m: { provider: string; model: string; override: boolean }) => void
-  onSend: (text: string) => void
+  onSend: (text: string) => boolean
+  draft: string
+  onDraftChange: (text: string, pickedPath?: string) => void
+  onContext?: () => void
+  onError: (message: string) => void
+  reloadVersion?: number
   onAbort: () => void
   onNewSession: () => void
   onModeChange: (mode: string) => void
@@ -33,6 +39,7 @@ interface MenuEntry {
   kind: 'command' | 'skill'
 }
 
+const labels: Record<string, string> = { default: '默认确认', accept: '自动接受编辑', bypass: '跳过确认' }
 const MODES = ['default', 'accept', 'bypass'] as const
 
 /** 输入卡:编辑器(14 行封顶 + / 触发指令列表)+ 控制行(§10.3/§10.7)。 */
@@ -50,33 +57,61 @@ export default function Composer({
   sessionModel,
   onSessionModelChange,
   onSend,
+  draft,
+  onDraftChange: setDraft,
+  onError,
+  reloadVersion,
   onAbort,
   onNewSession,
   onModeChange,
   onOpenSettings,
+  onContext,
 }: Props) {
-  const [draft, setDraft] = useState('')
-  const [menuOpen, setMenuOpen] = useState(false)
+  const [popup, setPopup] = useState<'menu' | 'at' | 'mode' | 'model' | 'usage' | null>(null)
+  const [selected, setSelected] = useState(0)
+  const menuOpen = popup === 'menu'
+  const atOpen = popup === 'at'
+  const modeOpen = popup === 'mode'
+  const modelOpen = popup === 'model'
+  const usageOpen = popup === 'usage'
   const [menuQuery, setMenuQuery] = useState('') // slash 触发时 = "/" 后的过滤词
-  const [atOpen, setAtOpen] = useState(false)
   const [atQuery, setAtQuery] = useState('') // @ 后的文件名过滤词
   const [atItems, setAtItems] = useState<string[]>([])
-  const [modelOpen, setModelOpen] = useState(false)
-  const [modeOpen, setModeOpen] = useState(false)
-  const [usageOpen, setUsageOpen] = useState(false)
-  const [currentModel, setCurrentModel] = useState(modelName)
+  const currentModel = sessionModel?.model ?? modelName
+  const [switchingModel, setSwitchingModel] = useState(false)
   const [skills, setSkills] = useState<Array<{ name: string; description: string }>>([])
   const editorRef = useRef<HTMLTextAreaElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    api.skills(workspace).then(setSkills).catch(() => {})
-  }, [workspace])
+    setSkills([])
+    if (!workspace) return
+    let cancelled = false
+    api.skills(workspace).then((items) => {
+      if (!cancelled) setSkills(items)
+    }).catch((e) => {
+      if (!cancelled) onError(`加载技能失败：${e.message}`)
+    })
+    return () => { cancelled = true }
+  }, [workspace, reloadVersion, onError])
 
   useEffect(() => {
-    // 芯片显示当前会话生效模型(会话级选择优先,否则全局默认)
-    setCurrentModel(sessionModel?.model ?? modelName)
-  }, [sessionModel, modelName])
+    setPopup(null)
+  }, [sessionId, workspace])
+
+  const changeModel = async (provider: string, model: string) => {
+    if (!sessionId || switchingModel) return
+    setSwitchingModel(true)
+    try {
+      const result = await api.setSessionModel(sessionId, provider, model)
+      onSessionModelChange({ provider: result.provider, model: result.model, override: result.override })
+      setPopup(null)
+    } catch (e) {
+      onError(`切换模型失败：${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setSwitchingModel(false)
+    }
+  }
 
   useEffect(() => {
     const el = editorRef.current
@@ -90,11 +125,7 @@ export default function Composer({
   useEffect(() => {
     const onDown = (e: PointerEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setMenuOpen(false)
-        setAtOpen(false)
-        setModelOpen(false)
-        setModeOpen(false)
-        setUsageOpen(false)
+        setPopup(null)
       }
     }
     window.addEventListener('pointerdown', onDown)
@@ -103,38 +134,43 @@ export default function Composer({
 
   const onDraftChange = (value: string) => {
     setDraft(value)
+    setSelected(0)
     // "/"(开头)→ 指令列表;"@词"(行内)→ 文件引用菜单(§13-B1);两者互斥
-    if (value.startsWith('/')) {
+    if (/^\/\S*$/.test(value)) {
       setMenuQuery(value.slice(1))
-      setMenuOpen(true)
-      setAtOpen(false)
+      setPopup('menu')
       return
     }
     const atMatch = /(^|\s)@([^\s@]*)$/.exec(value)
     if (atMatch) {
       setAtQuery(atMatch[2])
-      setAtOpen(true)
-      setMenuOpen(false)
+      setPopup('at')
       return
     }
-    if (menuOpen && menuQuery !== '') {
-      setMenuOpen(false)
-      setMenuQuery('')
-    }
-    if (atOpen) setAtOpen(false)
+    setPopup(null)
+    setMenuQuery('')
   }
 
   // @ 菜单防抖搜索(§13-B1)
   useEffect(() => {
-    if (!atOpen) return
+    setAtItems([])
+    if (!atOpen || !workspace) return
+    let cancelled = false
     const timer = setTimeout(() => {
       api
         .filesSearch(workspace, atQuery)
-        .then((r) => setAtItems(r.results))
-        .catch(() => setAtItems([]))
+        .then((r) => {
+          if (!cancelled) setAtItems(r.results)
+        })
+        .catch((e) => {
+          if (!cancelled) onError(`查找文件失败：${e.message}`)
+        })
     }, 300)
-    return () => clearTimeout(timer)
-  }, [atOpen, atQuery])
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [atOpen, atQuery, workspace, onError])
 
   /** 指令 + 技能的合并清单(slash 模式按 query 过滤)。 */
   const menuItems = useMemo(() => {
@@ -152,57 +188,62 @@ export default function Composer({
     return q ? all.filter((m) => m.name.toLowerCase().includes(q)) : all
   }, [menuQuery, skills])
 
+  useEffect(() => {
+    rootRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' })
+  }, [selected, popup])
+
   const pickEntry = (entry: MenuEntry) => {
-    setMenuOpen(false)
+    setPopup(null)
     setMenuQuery('')
     if (entry.kind === 'command' && entry.name === 'new') {
+      if (draft.startsWith('/')) setDraft('')
       onNewSession()
-      setDraft('')
       editorRef.current?.focus()
       return
     }
     // /plan 与技能:插入文本,Enter 发送(服务端 /plan 拦截;技能由 LLM 解析)
-    setDraft(`/${entry.name} `)
+    const rest = draft.replace(/^\/\S*\s*/, '')
+    setDraft('/' + entry.name + ' ' + rest)
     editorRef.current?.focus()
   }
 
   /** 选中 @ 文件:替换草稿末尾的 @token 为相对路径 + 空格。 */
   const pickFile = (path: string) => {
-    setAtOpen(false)
+    setPopup(null)
     setAtQuery('')
-    setDraft((prev) => prev.replace(/@([^\s@]*)$/, `${path} `))
+    setDraft(draft.slice(0, draft.lastIndexOf('@')) + path + ' ', path)
     editorRef.current?.focus()
   }
 
   const submit = () => {
     // running 时允许提交=入队(当前任务完成后 FIFO 执行,服务端裁决);
-    // 此时按钮是"停止",键盘 Enter 才是排队入口
-    if (!draft.trim()) return
-    onSend(draft)
+    // 有草稿时可按 Enter 或点击加入队列。
+    if (disabled || !draft.trim() || !onSend(draft)) return
     setDraft('')
-    setMenuOpen(false)
+    setPopup(null)
     setMenuQuery('')
-    setAtOpen(false)
   }
 
   const onKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing) return
     if (e.key === 'Escape') {
-      setMenuOpen(false)
-      setAtOpen(false)
-      setModelOpen(false)
-      setModeOpen(false)
-      setUsageOpen(false)
+      setPopup(null)
+      return
+    }
+    const count = atOpen ? atItems.length : menuOpen ? menuItems.length : 0
+    if (count && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault()
+      setSelected(i => (i + (e.key === 'ArrowDown' ? 1 : -1) + count) % count)
       return
     }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
-      if (menuOpen && draft.startsWith('/') && menuItems.length > 0) {
-        // slash 列表打开时,Enter 选中第一项(而非发送)
-        pickEntry(menuItems[0])
+      if (menuOpen && menuItems.length > 0) {
+        pickEntry(menuItems[selected] ?? menuItems[0])
         return
       }
       if (atOpen && atItems.length > 0) {
-        pickFile(atItems[0])
+        pickFile(atItems[selected] ?? atItems[0])
         return
       }
       submit()
@@ -210,13 +251,16 @@ export default function Composer({
   }
 
   return (
-    <div className={styles.root} ref={rootRef}>
+    <div className={styles.root} ref={rootRef} onKeyDown={e => {
+      if (e.key === 'Escape' && !e.nativeEvent.isComposing) setPopup(null)
+    }}>
       <div className={styles.editor}>
         <textarea
           ref={editorRef}
           rows={1}
           value={draft}
-          placeholder={running ? 'Agent 工作中…' : '输入消息,/ 指令与技能,@ 引用文件'}
+          aria-label="消息"
+          placeholder={running ? '继续输入，按 Enter 加入队列…' : '描述你的任务，@ 引用文件，/ 使用指令或技能'}
           onChange={(e) => onDraftChange(e.target.value)}
           onKeyDown={onKeyDown}
           disabled={disabled}
@@ -228,7 +272,7 @@ export default function Composer({
         <div className={styles.menu} role="listbox">
           <div className={styles.menuSection}>指令</div>
           {menuItems.filter((m) => m.kind === 'command').map((m) => (
-            <button key={m.name} className={styles.menuItem} onClick={() => pickEntry(m)}>
+            <button key={m.name} role="option" aria-selected={menuItems[selected] === m} className={styles.menuItem} onClick={() => pickEntry(m)}>
               <span className={styles.menuName}>/{m.name}</span>
               <span className={styles.menuDesc}>{m.desc}</span>
             </button>
@@ -238,7 +282,7 @@ export default function Composer({
           )}
           <div className={styles.menuSection}>技能</div>
           {menuItems.filter((m) => m.kind === 'skill').map((m) => (
-            <button key={m.name} className={styles.menuItem} onClick={() => pickEntry(m)}>
+            <button key={m.name} role="option" aria-selected={menuItems[selected] === m} className={styles.menuItem} onClick={() => pickEntry(m)}>
               <span className={styles.menuName}>/{m.name}</span>
               <span className={styles.menuDesc}>{m.desc}</span>
             </button>
@@ -254,7 +298,7 @@ export default function Composer({
         <div className={styles.menu} role="listbox">
           <div className={styles.menuSection}>文件</div>
           {atItems.map((p) => (
-            <button key={p} className={styles.menuItem} onClick={() => pickFile(p)} title={p}>
+            <button key={p} role="option" aria-selected={atItems[selected] === p} className={styles.menuItem} onClick={() => pickFile(p)} title={p}>
               <span className={styles.menuName}>{p.split('/').pop()}</span>
               <span className={styles.menuDesc}>{p}</span>
             </button>
@@ -272,30 +316,31 @@ export default function Composer({
             aria-label="指令与技能"
             aria-expanded={menuOpen}
             onClick={() => {
+              setSelected(0)
+              editorRef.current?.focus()
               setMenuQuery('')
-              setMenuOpen((v) => !v)
+              setPopup(menuOpen ? null : 'menu')
             }}
             disabled={disabled}
           >
-            +
+            <Plus size={18} />
           </button>
           {planMode && (
             <span className={styles.planChip} title="Plan 模式开启中：只读探索并产出计划，输入 /plan 退出">
-              Plan
+              计划
             </span>
           )}
           <div className={styles.menuAnchor}>
             <button
               className={styles.modeChip}
               aria-expanded={modeOpen}
-              onClick={() => setModeOpen((v) => !v)}
-              disabled={disabled}
+              onClick={() => setPopup(modeOpen ? null : 'mode')}
+              disabled={disabled || !sessionId}
               title="权限模式"
             >
-              {permissionMode}
-              <svg width={10} height={10} viewBox="0 0 16 16" fill="none" aria-hidden>
-                <path d="M3 6l5 5 5-5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-              </svg>
+              <ShieldCheck size={15} />
+              {labels[permissionMode] ?? permissionMode}
+              <ChevronDown size={13} />
             </button>
             {modeOpen && (
               <div className={styles.modeMenu}>
@@ -305,10 +350,10 @@ export default function Composer({
                     className={styles.modeItem}
                     onClick={() => {
                       onModeChange(m)
-                      setModeOpen(false)
+                      setPopup(null)
                     }}
                   >
-                    <span className={styles.menuName}>{m}</span>
+                    <span className={styles.menuName}>{labels[m]}</span>
                     {m === permissionMode && (
                       <svg width={14} height={14} viewBox="0 0 16 16" fill="none" aria-hidden>
                         <path
@@ -326,13 +371,13 @@ export default function Composer({
           </div>
         </div>
         <div className={styles.trailing}>
-          <ContextMeter context={context} cacheHit={usage?.cache_hit ?? null} />
+          <ContextMeter context={context} onOpen={() => { setPopup(null); onContext?.() }} />
           <div className={styles.menuAnchor}>
             {usage && usage.total_tokens > 0 && (
               <button
                 className={styles.usageChip}
                 aria-expanded={usageOpen}
-                onClick={() => setUsageOpen((v) => !v)}
+                onClick={() => setPopup(usageOpen ? null : 'usage')}
                 title="会话累计用量"
               >
                 {fmtTokens(usage.total_tokens)} tok
@@ -361,14 +406,12 @@ export default function Composer({
             <button
               className={styles.modelChip}
               aria-expanded={modelOpen}
-              onClick={() => setModelOpen((v) => !v)}
-              disabled={disabled}
+              onClick={() => setPopup(modelOpen ? null : 'model')}
+              disabled={disabled || !sessionId}
               title="切换模型"
             >
-              {currentModel || '模型'}
-              <svg width={10} height={10} viewBox="0 0 16 16" fill="none" aria-hidden>
-                <path d="M3 6l5 5 5-5" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
-              </svg>
+              <span>{currentModel || '模型'}</span>
+              <ChevronDown size={13} />
             </button>
             {modelOpen && (
               <div className={styles.modelMenu}>
@@ -378,16 +421,8 @@ export default function Composer({
                 {sessionModel?.override && (
                   <button
                     className={styles.modelItem}
-                    onClick={async () => {
-                      try {
-                        const r = await api.setSessionModel(sessionId, '', '')
-                        setCurrentModel(r.model)
-                        onSessionModelChange({ provider: r.provider, model: r.model, override: r.override })
-                        setModelOpen(false)
-                      } catch (e) {
-                        alert(e instanceof Error ? e.message : String(e))
-                      }
-                    }}
+                    disabled={switchingModel}
+                    onClick={() => changeModel('', '')}
                   >
                     <span className={styles.menuName}>跟随全局默认</span>
                     <span className={styles.menuDesc}>{modelName}</span>
@@ -398,16 +433,8 @@ export default function Composer({
                     <div className={styles.menuSection}>{p.name}</div>
                     <button
                       className={styles.modelItem}
-                      onClick={async () => {
-                        try {
-                          const r = await api.setSessionModel(sessionId, p.name, p.model)
-                          setCurrentModel(r.model)
-                          onSessionModelChange({ provider: r.provider, model: r.model, override: r.override })
-                          setModelOpen(false)
-                        } catch (e) {
-                          alert(e instanceof Error ? e.message : String(e))
-                        }
-                      }}
+                      disabled={switchingModel}
+                      onClick={() => changeModel(p.name, p.model)}
                     >
                       <span className={styles.menuName}>{p.model}</span>
                       <span className={styles.menuDesc}>{p.protocol}</span>
@@ -425,12 +452,16 @@ export default function Composer({
                   </div>
                 ))}
                 <div className={styles.menuSection} />
-                <button className={styles.modelItem} onClick={onOpenSettings}>
+                <button className={styles.modelItem} onClick={() => { setPopup(null); onOpenSettings() }}>
                   <span className={styles.menuName}>管理模型…</span>
                 </button>
               </div>
             )}
           </div>
+          {running && draft.trim() && <button className={styles.toolBtn}
+            aria-label="加入队列" title="加入队列" onClick={submit} disabled={disabled}>
+            <ListPlus size={17} />
+          </button>}
           {running ? (
             <button
               className={`${styles.primaryBtn} ${styles.stopBtn}`}
@@ -445,18 +476,10 @@ export default function Composer({
             <button
               className={styles.primaryBtn}
               aria-label="发送"
-              disabled={running || !draft.trim()}
+              disabled={disabled || running || !draft.trim()}
               onClick={submit}
             >
-              <svg viewBox="0 0 16 16" width={15} height={15} aria-hidden>
-                <path
-                  d="M8 14V2M8 2L3 7M8 2l5 5"
-                  stroke="currentColor"
-                  strokeWidth="1.6"
-                  strokeLinecap="round"
-                  fill="none"
-                />
-              </svg>
+              <ArrowUp size={19} />
             </button>
           )}
         </div>

@@ -476,6 +476,7 @@ class AgentTool(Tool):
                 bg_agent,
                 task="" if fork_mode else task_text,
                 name=display,
+                role=p.subagent_type or "fork",
             )
             bg = self._task_manager.get(task_id)
             if bg is not None:
@@ -490,7 +491,9 @@ class AgentTool(Tool):
             )
 
         fg_start = time.monotonic()
-        result = await runner.run_to_completion(task_text)
+        result = await self._task_manager.observe_foreground(
+            runner, task_text, display, p.subagent_type or "fork",
+        )
         log.info(
             "sub-agent completed: type=%s elapsed=%.1fs",
             p.subagent_type,
@@ -644,6 +647,7 @@ class AgentTool(Tool):
             _TeammateRunner(runner, self._team_manager, team_name, teammate_name, agent_id),
             task=task,
             name=f"{team_name}/{teammate_name}",
+            role=definition.agent_type,
         )
         bg = self._task_manager.get(task_id)
         if bg is not None:

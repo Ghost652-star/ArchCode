@@ -111,6 +111,8 @@ class PermissionRequest:
     question: str | None = None
     options: list | None = None
     multi_select: bool = False
+    target: str | None = None
+    command: str | None = None
 
 
 @dataclass
@@ -710,7 +712,7 @@ class Agent:
         # 实时进度:后台子 agent/队员的工具活动(主 agent 无 recorder,零开销)
         recorder = self._progress_recorder
         if recorder is not None:
-            recorder.record_tool(tc.tool_name, tc.arguments)
+            recorder.record_tool(tc.tool_name, tc.arguments, tc.tool_id)
 
         tool = self._tool_registry.get(tc.tool_name)
         start = time.monotonic()
@@ -858,6 +860,8 @@ class Agent:
                     question=question,
                     options=options,
                     multi_select=multi_select,
+                    target=normalized_args.get("file_path") if tc.tool_name in ("ReadFile", "WriteFile", "EditFile") else None,
+                    command=normalized_args.get("command") if tc.tool_name == "Bash" else None,
                 )
                 yield req
                 value = await wait_hitl_answer(future, self._abort_event)
@@ -922,7 +926,12 @@ class Agent:
 
         # 截断/落盘:先落盘(>50K 全文存磁盘可恢复),再硬截断(>10K 有损)
         # 顺序关键 —— 落盘必须在截断之前,>50K 的全文才能完整存下来
+        original = result
         result = self._maybe_persist_or_truncate(tc.tool_id, result)
+        if result is not original and len(result.output) < len(original.output):
+            if observe := getattr(self, "_web_compression", None):
+                observe("layer1", 1)
+        del original
 
         # 记录 Read 类工具的输出,供压缩后恢复上下文用
         self._record_recovery_data(tool, tc, result)
@@ -1047,6 +1056,8 @@ class Agent:
             if final is None:
                 return tc, ToolResult(output="no result", is_error=True), 0.0, False
             result, elapsed, is_unknown = final
+            if self._progress_recorder is not None:
+                self._progress_recorder.finish_tool(tc.tool_id, result.is_error, elapsed, tc, self._work_dir)
             return tc, result, elapsed, is_unknown
 
         tasks = [run_one(tc) for tc in calls]
@@ -1070,7 +1081,9 @@ class Agent:
         # 起始封口(§R4):上次 run 留下的悬空 tool_calls 在此自愈,
         # 否则本条消息的第一次 LLM 调用就会被 API 400 拒绝。
         seal_dangling_tool_calls(conversation)
-        conversation.add_user(user_input)
+        # SubAgentRunner / fork 已将任务放入历史，空串表示沿用该任务。
+        if user_input.strip():
+            conversation.add_user(user_input)
 
         # 日志关联(logging plan):有会话 ID 时重绑 session 列;
         # 子 agent 对话未绑 Session → 不动,保留继承值
@@ -1171,7 +1184,7 @@ class Agent:
                     and self._session_dir is not None
                 ):
                     try:
-                        apply_tool_result_budget(
+                        replacements = apply_tool_result_budget(
                             conversation=conversation,
                             session_dir=self._session_dir,
                             state=self._replacement_state,
@@ -1181,6 +1194,9 @@ class Agent:
                             old_result_snip_chars=self._compression.old_result_snip_chars,
                             keep_recent_turns=self._compression.keep_recent_turns,
                         )
+                        observe = getattr(self, "_web_compression", None)
+                        if replacements and observe:
+                            observe("layer1", len(replacements))
                     except Exception:
                         # Layer 1 失败不能阻塞 agent loop,降级到原样发
                         pass
@@ -1201,6 +1217,8 @@ class Agent:
                         def _on_started() -> None:
                             if not started_flag:
                                 started_flag.append("started")
+                                if observe := getattr(self, "_web_compression", None):
+                                    observe("auto")
 
                         try:
                             tool_schemas = self._tool_schemas()
@@ -1309,6 +1327,8 @@ class Agent:
                         def _on_force_started() -> None:
                             if not force_started_flag:
                                 force_started_flag.append("started")
+                                if observe := getattr(self, "_web_compression", None):
+                                    observe("force")
 
                         try:
                             tool_schemas = self._tool_schemas()
@@ -1559,6 +1579,8 @@ class Agent:
                                     yield item
                                     continue
                                 result, elapsed, is_unknown = item
+                                if self._progress_recorder is not None:
+                                    self._progress_recorder.finish_tool(tc.tool_id, result.is_error, elapsed, tc, self._work_dir)
 
                             if result is None:
                                 # 工具被取消 / 没结果

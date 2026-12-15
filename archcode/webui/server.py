@@ -43,6 +43,8 @@ from archcode.memory.session import (
     TIME_GAP_BOUNDARY_MESSAGE,
 )
 from archcode.runtime import build_agent_runtime
+from archcode.webui.observations import relative_file
+from archcode.webui.git_review import register_git_review
 from archcode.webui.registry import EventChannel, RuntimeRegistry, SessionRuntime
 
 log = logging.getLogger(__name__)
@@ -60,19 +62,32 @@ class ServerState:
         self.registry.default_provider_name = (
             providers[0].name if providers else None
         )
-        self._permissions: dict[str, asyncio.Future] = {}
-        self._pending_permits: list[dict] = []  # 重连时重发的未决请求
+        self._permissions: dict[str, tuple[asyncio.Future, EventChannel | None]] = {}
 
-    def register_permission(self, req: PermissionRequest) -> str:
+    def register_permission(self, req: PermissionRequest, channel: EventChannel | None) -> str:
         rid = uuid.uuid4().hex
-        self._permissions[rid] = req.future
+        self._permissions[rid] = (req.future, channel)
         return rid
 
     def resolve_permission(self, request_id: str, value) -> None:
-        future = self._permissions.pop(request_id, None)
-        if future is None or future.done():
+        entry = self._permissions.pop(request_id, None)
+        if entry is None:
             raise HTTPException(404, f"unknown or resolved permission: {request_id}")
+        future, channel = entry
+        if channel is not None:
+            channel.permissions.pop(request_id, None)
+            channel.publish({"type": "permission_resolved", "request_id": request_id})
+        if future.done():
+            raise HTTPException(404, f"permission expired: {request_id}")
         future.set_result(value)
+
+    def clear_permissions(self, channel: EventChannel) -> None:
+        for rid in list(channel.permissions):
+            future, _ = self._permissions.pop(rid)
+            channel.permissions.pop(rid)
+            channel.publish({"type": "permission_resolved", "request_id": rid})
+            if not future.done():
+                future.cancel()
 
 
 STATE: ServerState | None = None
@@ -95,6 +110,34 @@ def _workspace_or_error(workspace: str | None):
     if not paths:
         raise HTTPException(400, "尚未注册任何工作区")
     return reg.workspace(paths[0])
+
+
+def _registered_workspace(workspace: str):
+    reg = _registry()
+    ws = reg.workspaces.get(reg._key(workspace)) if workspace else None
+    if ws is None:
+        raise HTTPException(404, "工作区未注册")
+    return ws
+
+
+register_git_review(app, _registered_workspace)
+
+
+@app.get("/api/mcp/status")
+def api_mcp_status(workspace: str):
+    from archcode.config import load_config
+
+    ws = _registered_workspace(workspace)
+    active = {s.name: s for s in ws.config.mcp_servers}
+    servers = ws.mcp_manager.status() if ws.mcp_manager is not None else [
+        {"name": name, "tools": 0, "status": "idle"} for name in active
+    ]
+    try:
+        saved = {s.name: s for s in load_config(project_dir=ws.work_dir).mcp_servers}
+    except Exception as exc:
+        raise HTTPException(400, "配置读取失败，请检查配置文件") from exc
+    changed = sorted(k for k in active.keys() | saved.keys() if active.get(k) != saved.get(k))
+    return {"servers": servers, "pending_restart": changed}
 
 
 def _session_or_error(session_id: str) -> SessionRuntime:
@@ -157,21 +200,26 @@ _WIRE_NAMES = {
 }
 
 
-def serialize_event(event) -> dict:
+def serialize_event(event, channel: EventChannel | None = None) -> dict:
     """AgentEvent → wire JSON dict;HITL 权限请求注册进全局 future 桥。"""
     if isinstance(event, PermissionRequest):
         assert STATE is not None
-        rid = STATE.register_permission(event)
-        return {
+        rid = STATE.register_permission(event, channel)
+        payload = {
             "type": "permission_request",
             "request_id": rid,
             "tool_name": event.tool_name,
             "category": event.category,
+            "target": event.target,
+            "command": event.command,
             "reason": event.reason,
             "question": event.question,
             "options": event.options,
             "multi_select": event.multi_select,
         }
+        if channel is not None:
+            channel.permissions[rid] = payload
+        return payload
     if isinstance(event, ToolResultEvent):
         return {
             "type": "tool_result",
@@ -202,6 +250,12 @@ def api_state():
     reg = _registry()
     return {
         "running_session_ids": reg.running_session_ids(),
+        "startup_workspace": str(STARTUP_WORK_DIR) if STARTUP_WORK_DIR else None,
+        "runs": [
+            {"session_id": rt.session_id, "run_id": rt.events.run_id,
+             "waiting": bool(rt.events.permissions), "queued_count": len(rt.pending)}
+            for rt in list(reg.sessions.values()) if rt.running and rt.events is not None
+        ],
         "workspaces": reg.workspace_paths(),
         "max_concurrent_runs": reg.max_concurrent_runs,
     }
@@ -270,30 +324,44 @@ async def api_new_session(body: dict):
     return {"session_id": rt.session_id, "workspace": str(ws.work_dir)}
 
 
+def _owned_session(session_id: str, workspace: str | None) -> SessionRuntime | None:
+    rt = _registry().session(session_id)
+    if rt and workspace and Path(workspace).resolve() != rt.workspace.work_dir:
+        raise HTTPException(404, f"session not found in workspace: {session_id}")
+    return rt
+
+
 @app.post("/api/sessions/{session_id}/resume")
 async def api_resume_session(session_id: str, workspace: str | None = None):
     """打开会话:确保其 SessionRuntime 存在(从磁盘恢复)。"""
-    if _registry().session(session_id) is not None:
-        return {"ok": True, "session_id": session_id}
+    existing = _owned_session(session_id, workspace)
+    if existing is not None:
+        return {"ok": True, "session_id": existing.session_id}
     ws = _workspace_or_error(workspace)
     rt = await ws.build_session_runtime(resume_id=session_id)
-    if rt.session is None or rt.session.id != session_id:
+    # 两个浏览器同时恢复同一会话时，保留先注册的运行时及其事件通道。
+    existing = _registry().session(session_id)
+    if existing is not None or rt.session is None or rt.session.id != session_id:
         if rt.session is not None:
             rt.session.close()
-        _registry().drop_session(rt.session_id)
+        manager = getattr(rt.agent, "_worktree_manager", None)
+        if manager is not None:
+            await manager.shutdown_cleanup_task()
+        if existing is not None and existing.workspace is ws:
+            return {"ok": True, "session_id": existing.session_id}
         raise HTTPException(404, f"session not found: {session_id}")
     _registry().register_session(rt)
     return {"ok": True, "session_id": session_id}
 
 
 @app.post("/api/sessions/{session_id}/rename")
-def api_rename_session(session_id: str, body: dict, workspace: str | None = None):
+async def api_rename_session(session_id: str, body: dict, workspace: str | None = None):
     title = str((body or {}).get("title", "")).strip()
     if not title:
         raise HTTPException(400, "title is required")
-    ws = _workspace_or_error(workspace)
     # 草稿 id 也要能用:注册表别名解析到落盘后的正式 id(.meta 按正式 id 命名)
-    rt = _registry().session(session_id)
+    rt = _owned_session(session_id, workspace)
+    ws = rt.workspace if rt else _workspace_or_error(workspace)
     effective_id = rt.session_id if rt is not None else session_id
     if not ws.session_manager.rename(effective_id, title):
         raise HTTPException(404, f"session not found: {session_id}")
@@ -303,18 +371,31 @@ def api_rename_session(session_id: str, body: dict, workspace: str | None = None
 
 
 @app.delete("/api/sessions/{session_id}")
-def api_delete_session(session_id: str, workspace: str | None = None):
-    ws = _workspace_or_error(workspace)
-    rt = _registry().session(session_id)
+async def api_delete_session(session_id: str, workspace: str | None = None):
+    rt = _owned_session(session_id, workspace)
+    ws = rt.workspace if rt else _workspace_or_error(workspace)
     effective_id = rt.session_id if rt is not None else session_id
     if rt is not None:
         if rt.running:
             raise HTTPException(409, "cannot delete the running session")
+        if rt.activity:
+            if any(t["status"] == "running" for t in rt.activity.tasks()):
+                raise HTTPException(409, "请先停止运行中的子智能体")
+            rt.activity.close()
         if rt.session is not None:
             rt.session.close()  # 先关句柄,Windows 下不关无法删除
-        _registry().drop_session(effective_id)
-    if not ws.session_manager.delete(effective_id):
-        raise HTTPException(404, f"session not found: {session_id}")
+    try:
+        if not ws.session_manager.delete(effective_id):
+            raise HTTPException(404, f"session not found: {session_id}")
+    except OSError as exc:
+        raise HTTPException(409, f"删除会话失败: {exc}") from exc
+    finally:
+        # Windows 删除前必须释放句柄。失败后从磁盘重开，不能继续绑定已关闭的文件。
+        if rt is not None and rt.session is not None:
+            _registry().drop_session(effective_id)
+            manager = getattr(rt.agent, "_worktree_manager", None)
+            if manager is not None:
+                await manager.shutdown_cleanup_task()
     return {"ok": True}
 
 
@@ -349,7 +430,7 @@ def api_sessions_search(workspace: str | None = None, q: str = "", limit: int = 
 # ── 端点:对话运行(chat 启动式 + 事件订阅 + 中断)──────────────────────
 
 
-async def _run_session_message(rt: SessionRuntime, text: str) -> None:
+async def _run_session_message(rt: SessionRuntime, text: str, references=()) -> None:
     """会话运行任务:事件进通道,浏览器断开不影响;结束自行收尾。
 
     批次语义(TUI 排队同款,app.py _drain_submitted_inputs):首条跑完后若
@@ -358,12 +439,12 @@ async def _run_session_message(rt: SessionRuntime, text: str) -> None:
     """
     assert STATE is not None
     async with rt.lock:
-        if rt.events is None or rt.events.done:
-            rt.events = EventChannel()  # 新一轮:复用早订阅挂上的通道,已结束才换新
+        assert rt.events is not None
         try:
             was_draft = rt.session is None
             rt.materialize()
             _registry().materialize(rt)
+            rt.bind_activity()
             if was_draft and rt.session is not None:
                 # 草稿期间的会话级选择/权限模式落进 .meta(材料化后不丢)
                 meta = rt.session.meta
@@ -392,7 +473,6 @@ async def _run_session_message(rt: SessionRuntime, text: str) -> None:
                         except ValueError as e:
                             rt.model_choice = None
                             rt.events.publish({"type": "notice", "text": f"模型切换失败：{e}"})
-                rt.agent._abort_event.clear()  # 每条消息重置中断(同 TUI)
                 # 换脑通知:实际生成模型变了(会话级切换/重置)时,往对话注入
                 # 一条持久化的 user 通知——LLM 知道上文换过脑,UI 渲染成
                 # 分隔条;首条消息不发。
@@ -409,6 +489,13 @@ async def _run_session_message(rt: SessionRuntime, text: str) -> None:
                         }
                     )
                 rt.last_used_model = cur_model or rt.last_used_model
+                if rt.observations:
+                    for path in references:
+                        rt.observations.file(path, "reference")
+                rt.events.publish({
+                    "type": "user_message", "text": cur, "ts": int(time.time() * 1000),
+                    "queued_count": len(rt.pending),
+                })
                 turn_usage = {
                     "input": 0, "output": 0, "cache_read": 0, "cache_creation": 0, "rounds": 0,
                 }
@@ -421,7 +508,12 @@ async def _run_session_message(rt: SessionRuntime, text: str) -> None:
                             turn_usage["cache_read"] += int(event.cache_read)
                             turn_usage["cache_creation"] += int(event.cache_creation)
                             turn_usage["rounds"] += 1
-                        payload = serialize_event(event)
+                        if rt.observations:
+                            try:
+                                rt.observations.event(event)
+                            except Exception:
+                                log.warning("Failed to record activity", exc_info=True)
+                        payload = serialize_event(event, rt.events)
                         if isinstance(event, ToolResultEvent) and event.tool_name == "TodoWrite":
                             payload["todos"] = rt.todo_snapshot()
                         rt.events.publish(payload)
@@ -451,13 +543,22 @@ async def _run_session_message(rt: SessionRuntime, text: str) -> None:
                     break
                 if rt.pending:
                     cur = rt.pending.popleft()
+                    references = rt.pending_refs.popleft()
                     continue
                 break
+        except Exception as exc:
+            log.exception("session run failed: %s", rt.session_id)
+            rt.events.publish({"type": "error", "message": str(exc)})
         finally:
-            pending = list(STATE._permissions.items())
-            STATE._pending_permits = [
-                {"request_id": rid} for rid, _ in pending
-            ]
+            rt.pending.clear()
+            rt.pending_refs.clear()
+            if rt.observations:
+                try:
+                    rt.observations.finish()
+                except Exception:
+                    log.warning("Failed to finalize session activity", exc_info=True)
+            STATE.clear_permissions(rt.events)
+            rt.events.base_history = []
             rt.events.finish()
             rt.run_task = None
 
@@ -474,33 +575,42 @@ async def api_chat(body: dict):
     rt = reg.session(sid)
     if rt is None:
         raise HTTPException(404, f"会话未打开: {sid}")
+    message_id = str(body.get("client_message_id") or "").strip()
+    if message_id and message_id in rt.accepted_messages:
+        return {**rt.accepted_messages[message_id], "duplicate": True, "session_id": rt.session_id}
+    refs = body.get("references", [])
+    if not isinstance(refs, list) or len(refs) > 256:
+        raise HTTPException(400, "引用文件列表无效或超过 256 项")
+    references = []
+    for path in refs:
+        if not isinstance(path, str) or not path or path not in text or not relative_file(rt.workspace.work_dir, path):
+            raise HTTPException(400, "引用文件必须位于当前工作区并出现在消息中")
+        if path not in references:
+            references.append(path)
     if rt.running:
         if len(rt.pending) >= 10:
             raise HTTPException(429, "队列已满(10 条),等当前任务完成后再发")
         rt.pending.append(text)
-        if rt.events is not None:
-            rt.events.publish({"type": "queued", "position": len(rt.pending), "text": text[:80]})
-        return {
-            "ok": True,
-            "session_id": rt.session_id,
-            "queued": True,
-            "position": len(rt.pending),
-        }
-    if reg.running_count() >= reg.max_concurrent_runs:
-        raise HTTPException(429, f"并发运行已达上限({reg.max_concurrent_runs})")
-
-    rt.run_task = asyncio.create_task(
-        _run_session_message(rt, text), name=f"run-{sid}"
-    )
-    return {"ok": True, "session_id": rt.session_id}
-
-
-def _default_model_pair() -> tuple[str, str]:
-    """全局默认(供应商名, 模型名)。"""
-    assert STATE is not None
-    name = _registry().default_provider_name or ""
-    provider = next((p for p in STATE.providers if p.name == name), None)
-    return (name, provider.model if provider else "")
+        rt.pending_refs.append(references)
+        rt.events.publish({"type": "queued", "position": len(rt.pending), "text": text[:80]})
+    else:
+        if reg.running_count() >= reg.max_concurrent_runs:
+            raise HTTPException(429, f"并发运行已达上限({reg.max_concurrent_runs})")
+        # 在调度后台任务前固定批次与历史边界，允许响应后立即订阅。
+        if rt.events is None or rt.events.done:
+            rt.events = EventChannel()
+        rt.events.base_history = api_history(sid)
+        rt.agent._abort_event.clear()
+        rt.run_task = asyncio.create_task(_run_session_message(rt, text, references), name=f"run-{sid}")
+    result = {
+        "ok": True, "session_id": rt.session_id, "run_id": rt.events.run_id,
+        "queued": bool(rt.pending), "position": len(rt.pending),
+    }
+    if message_id:
+        if len(rt.accepted_messages) >= 64:
+            rt.accepted_messages.pop(next(iter(rt.accepted_messages)))
+        rt.accepted_messages[message_id] = result
+    return result
 
 
 def _default_model_pair() -> tuple[str, str]:
@@ -589,7 +699,7 @@ def api_session_model_set(session_id: str, body: dict):
 
 
 @app.get("/api/events/{session_id}")
-async def api_events(session_id: str, request: Request, after: int = -1):
+async def api_events(session_id: str, request: Request, after: int = -1, run_id: str | None = None):
     """订阅会话事件流(SSE):重放 after 之后的事件,实时跟随到运行结束。
 
     断线续传靠 Last-Event-ID 头(EventSource 自动带),查询参数 after 仅调试用。
@@ -597,10 +707,10 @@ async def api_events(session_id: str, request: Request, after: int = -1):
     (onerror 且 readyState=CONNECTING),没有 done 客户端就永远等不到结束。
     """
     rt = _registry().session(session_id)
-    if rt is None:
+    if rt is None or (run_id and (rt.events is None or rt.events.run_id != run_id)):
 
         async def _idle():
-            yield _sse({"type": "idle"})
+            yield _sse({"type": "stale" if run_id else "idle"})
             yield _sse({"type": "done"})
 
         return StreamingResponse(
@@ -609,15 +719,18 @@ async def api_events(session_id: str, request: Request, after: int = -1):
     if rt.events is None:
         # 先于首条消息订阅:挂上空通道等运行开张(否则拿到即时 idle,订阅形同虚设)
         rt.events = EventChannel()
-    if after < 0:
-        lei = request.headers.get("last-event-id", "")
-        if lei.isdigit():
-            after = int(lei)
+    channel = rt.events
+    lei = request.headers.get("last-event-id", "")
+    if lei.isdigit():
+        after = int(lei)
+    after = max(-1, after)
 
     async def _stream():
-        async for ev in rt.events.stream(after):
+        async for ev in channel.stream(after):
+            if ev["type"] == "permission_request" and ev["request_id"] not in channel.permissions:
+                continue
             yield _sse(ev)
-        yield _sse({"type": "done"})
+        yield _sse({"type": "done", "run_id": channel.run_id})
 
     return StreamingResponse(
         _stream(),
@@ -634,9 +747,27 @@ async def api_abort(body: dict):
     rt = _registry().session(sid)
     if rt is None:
         raise HTTPException(404, f"会话未打开: {sid}")
+    if body.get("run_id") and (not rt.events or rt.events.run_id != body["run_id"]):
+        raise HTTPException(409, "运行批次已变化")
     log.info("abort requested (web): session=%s", sid)
     rt.agent._abort_event.set()
     return {"ok": True}
+
+
+@app.get("/api/sessions/{session_id}/view")
+async def api_session_view(session_id: str):
+    """在同一事件循环切片内读取基线；正在运行时由 SSE 补齐整个批次。"""
+    rt = _session_or_error(session_id)
+    channel = rt.events if rt.running else None
+    return {
+        "session_id": rt.session_id,
+        "running": rt.running,
+        "run_id": channel.run_id if channel else None,
+        "history": channel.base_history if channel else api_history(session_id),
+        "after": -1,
+        "permissions": list(channel.permissions.values()) if channel else [],
+        "queued_count": len(rt.pending),
+    }
 
 
 @app.get("/api/history")
@@ -682,6 +813,8 @@ def api_context(session_id: str):
     rt = _session_or_error(session_id)
     total = rt.conversation.current_tokens()
     provider = rt.workspace.resolve_provider()
+    if rt.model_choice:
+        provider = next((p for p in rt.workspace.providers if p.name == rt.model_choice[0]), provider)
     window = int(getattr(provider, "context_window", 0) or 0) or 131072
     percent = min(1.0, total / window) if window > 0 else 0.0
 
@@ -729,6 +862,7 @@ def api_context(session_id: str):
         "total_tokens": total,
         "percent": percent,
         "window": window,
+        "estimated": True,
         "breakdown": {
             "messages": messages,
             "system": system,
@@ -764,7 +898,36 @@ def api_todo(session_id: str):
     return {"todos": rt.todo_snapshot()}
 
 
+@app.get("/api/session/activity")
+async def session_activity(session_id: str):
+    store = _session_or_error(session_id).activity
+    if store:
+        return store.snapshot()
+    return {**api_tasks(session_id), "files": [], "compressions": []}
+
+
+@app.get("/api/tasks/{task_id}")
+async def task_detail(task_id: str, session_id: str):
+    store = _session_or_error(session_id).activity
+    task = store.detail(task_id) if store else None
+    if task is None:
+        raise HTTPException(404, "任务不存在或已清理")
+    return task
+
+
+@app.post("/api/tasks/{task_id}/cancel")
+async def cancel_task(task_id: str, session_id: str):
+    await task_detail(task_id, session_id)
+    if not _session_or_error(session_id).activity.cancel(task_id):
+        raise HTTPException(409, "任务已结束或不支持单独停止")
+    return {"ok": True}
+
+
 @app.get("/api/tasks")
+async def list_session_tasks(session_id: str):
+    return api_tasks(session_id)
+
+
 def api_tasks(session_id: str):
     """后台任务清单(TaskManager 只读快照):状态/耗时/token/实时活动/结果预览。
 
@@ -772,6 +935,8 @@ def api_tasks(session_id: str):
     挂了 recorder;未挂的任务两字段为空/0)。
     """
     rt = _session_or_error(session_id)
+    if rt.activity:
+        return {"tasks": rt.activity.tasks()}
     manager = getattr(rt.agent, "_task_manager", None)
     if manager is None:
         return {"tasks": []}
@@ -1054,6 +1219,15 @@ def api_settings_put(scope: str, body: dict, workspace: str | None = None):
     items = (body or {}).get("items")
     if key not in ("providers", "mcp_servers", "hooks") or not isinstance(items, list):
         raise HTTPException(400, "body must be {key, items}")
+    if key == "hooks":
+        from archcode.hooks.engine import HookEngine
+
+        try:
+            _, diagnostics = HookEngine.from_config(items, work_dir=path.parent.parent)
+        except (ValueError, TypeError, AttributeError, re.error) as exc:
+            raise HTTPException(400, "钩子配置格式错误") from exc
+        if diagnostics:
+            raise HTTPException(400, diagnostics[0])
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
         backup = path.with_suffix(".yaml.bak")
@@ -1118,7 +1292,25 @@ def _reload_configurable(sessions) -> dict:
 @app.post("/api/reload")
 def api_reload():
     """POST /api/reload:重扫技能/子代理定义并重建 hooks(保存即生效)。"""
-    return _reload_configurable(list(STATE.registry.sessions.values()))
+    from archcode.config import load_config
+    from archcode.hooks.engine import HookEngine
+
+    reg = _registry()
+    diagnostics = []
+    for ws in list(reg.workspaces.values()):
+        try:
+            hooks = load_config(project_dir=ws.work_dir).hooks
+            _, errors = HookEngine.from_config(hooks, work_dir=ws.work_dir)
+        except Exception:
+            errors = ["配置读取失败"]
+        if errors:
+            diagnostics.extend(f"{ws.work_dir} · 保留原钩子 · {msg}" for msg in errors)
+            continue
+        # Only hooks are hot-reloadable. Preserve live providers and MCP clients.
+        ws.config.hooks = hooks
+    result = _reload_configurable(list(reg.sessions.values()))
+    result["diagnostics"] = (diagnostics + result["diagnostics"])[:20]
+    return result
 
 
 # ── 端点:工作区文件(只读浏览,圈定在工作区内)────────────────────────
@@ -1229,36 +1421,36 @@ def api_files_search(workspace: str | None = None, q: str = "", limit: int = 20)
     return {"results": results}
 
 
+_PICK_DIRECTORY = """
+import json
+import tkinter as tk
+from tkinter import filedialog
+
+root = tk.Tk()
+try:
+    root.withdraw()
+    root.attributes("-topmost", True)
+    path = filedialog.askdirectory(parent=root, title="选择工作区文件夹")
+    print(json.dumps(path or ""))
+finally:
+    root.destroy()
+"""
+
+
 @app.post("/api/workspace/pick")
 def api_workspace_pick():
-    """弹原生目录选择框(tkinter),返回所选绝对路径。
+    """独立进程的主线程持有 Tk，避免多个请求共享默认窗口。"""
+    import subprocess
 
-    服务仅绑定 127.0.0.1,与浏览器同机——所以服务端弹的窗口就是用户屏幕上
-    的窗口。tkinter 建在一次性线程里;同步端点跑在 FastAPI 线程池,阻塞不占
-    事件循环。
-    """
-    import threading
-
-    def _pick() -> None:
-        import tkinter as tk
-        from tkinter import filedialog
-
-        root = tk.Tk()
-        root.withdraw()
-        root.attributes("-topmost", True)
-        try:
-            picked["path"] = filedialog.askdirectory(title="选择工作区文件夹") or ""
-        finally:
-            root.destroy()
-
-    picked: dict = {}
     try:
-        t = threading.Thread(target=_pick, daemon=True)
-        t.start()
-        t.join()
-    except Exception as e:
-        raise HTTPException(500, f"目录选择器不可用: {e}")
-    path = (picked.get("path") or "").strip()
+        result = subprocess.run(
+            [sys.executable, "-I", "-X", "utf8", "-c", _PICK_DIRECTORY],
+            capture_output=True, encoding="utf-8", check=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        path = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise HTTPException(500, "无法打开目录选择器，请手动输入工作区路径") from exc
     return {"ok": bool(path), "path": path or None}
 
 

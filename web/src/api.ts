@@ -1,7 +1,7 @@
 /** 服务端 API 客户端:REST + SSE 订阅(多会话并行版,plan §4.3)。 */
 
 import type {
-  AgentState,
+  WireEvent,
   ContextInfo,
   DirListing,
   FileContent,
@@ -11,14 +11,27 @@ import type {
   UsageTotal,
 } from './types'
 
-async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
+export class ApiError extends Error {
+  constructor(public status: number, message: string) {
+    super(message)
+  }
+}
+
+export async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json' },
     ...init,
   })
   if (!res.ok) {
     const detail = await res.text()
-    throw new Error(`${res.status}: ${detail}`)
+    let message = detail
+    try {
+      const body = JSON.parse(detail)
+      if (typeof body.detail === 'string') message = body.detail
+    } catch {
+      // 网关或服务启动时可能返回纯文本
+    }
+    throw new ApiError(res.status, message || res.statusText)
   }
   return res.json() as Promise<T>
 }
@@ -36,6 +49,8 @@ export const api = {
   state: () =>
     jsonFetch<{
       running_session_ids: string[]
+      startup_workspace: string | null
+      runs: Array<{ session_id: string; run_id: string; waiting: boolean; queued_count: number }>
       workspaces: string[]
       max_concurrent_runs: number
     }>('/api/state'),
@@ -106,9 +121,9 @@ export const api = {
       method: 'DELETE',
     }),
 
-  sessionsSearch: (workspace: string, query: string) =>
+  sessionsSearch: (workspace: string, query: string, signal?: AbortSignal) =>
     jsonFetch<{ results: Array<{ id: string; title: string; excerpt: string }> }>(
-      `/api/sessions/search${q({ workspace, q: query })}`,
+      `/api/sessions/search${q({ workspace, q: query })}`, { signal },
     ),
 
   history: (sessionId: string) =>
@@ -117,20 +132,27 @@ export const api = {
     ),
 
   // ── 对话运行 ──
-  chat: (sessionId: string, text: string) =>
-    jsonFetch<{ ok: boolean; session_id: string; queued?: boolean; position?: number }>('/api/chat', {
+  view: (sessionId: string) =>
+    jsonFetch<{
+      session_id: string
+      run_id: string | null
+      running: boolean
+      history: Array<Record<string, unknown>>
+      after: number
+      permissions: WireEvent[]
+      queued_count: number
+    }>(`/api/sessions/${sessionId}/view`),
+
+  chat: (sessionId: string, text: string, clientMessageId: string, references?: string[]) =>
+    jsonFetch<{ ok: boolean; session_id: string; run_id: string; duplicate?: boolean; queued?: boolean; position?: number }>('/api/chat', {
       method: 'POST',
-      body: JSON.stringify({ session_id: sessionId, text }),
+      body: JSON.stringify({ session_id: sessionId, text, client_message_id: clientMessageId, references: references?.length ? references : undefined }),
     }),
 
-  /** 订阅会话事件流的 SSE 地址(after = 已消费到的 seq,断线续传)。 */
-  eventsUrl: (sessionId: string, after: number = -1) =>
-    `/api/events/${sessionId}${q({ after })}`,
-
-  abort: (sessionId: string) =>
+  abort: (sessionId: string, runId: string) =>
     jsonFetch<{ ok: boolean }>('/api/abort', {
       method: 'POST',
-      body: JSON.stringify({ session_id: sessionId }),
+      body: JSON.stringify({ session_id: sessionId, run_id: runId }),
     }),
 
   // ── 逐会话观测 ──
@@ -231,7 +253,7 @@ export const api = {
     ),
 
   putSettings: (scope: string, workspace: string, key: string, items: unknown[]) =>
-    jsonFetch<{ ok: boolean; restart_required: boolean }>(
+    jsonFetch<{ ok: boolean; path: string; restart_required: boolean }>(
       `/api/settings/${scope}${q({ workspace })}`,
       { method: 'PUT', body: JSON.stringify({ key, items }) },
     ),
@@ -248,14 +270,14 @@ export const api = {
     }>('/api/reload', { method: 'POST' }),
 
   // ── 工作区文件(按工作区)──
-  listFiles: (workspace: string, path: string) =>
-    jsonFetch<DirListing>(`/api/files${q({ workspace, path })}`),
+  listFiles: (workspace: string, path: string, signal?: AbortSignal) =>
+    jsonFetch<DirListing>(`/api/files${q({ workspace, path })}`, { signal }),
 
-  readFile: (workspace: string, path: string) =>
-    jsonFetch<FileContent>(`/api/file${q({ workspace, path })}`),
+  readFile: (workspace: string, path: string, signal?: AbortSignal) =>
+    jsonFetch<FileContent>(`/api/file${q({ workspace, path })}`, { signal }),
 
-  filesSearch: (workspace: string, query: string) =>
-    jsonFetch<FileSearch>(`/api/files/search${q({ workspace, q: query })}`),
+  filesSearch: (workspace: string, query: string, signal?: AbortSignal) =>
+    jsonFetch<FileSearch>(`/api/files/search${q({ workspace, q: query })}`, { signal }),
 
   pickDirectory: () =>
     jsonFetch<{ ok: boolean; path: string | null }>('/api/workspace/pick', {
@@ -269,28 +291,33 @@ export const api = {
  */
 export function subscribeEvents(
   sessionId: string,
-  onEvent: (event: { type: string; [k: string]: unknown }) => void,
-  onEnd: () => void,
+  runId: string,
+  after: number,
+  onEvent: (event: WireEvent) => void,
+  onEnd: (recover: boolean) => void,
+  onConnection: (connected: boolean) => void,
 ): () => void {
-  const es = new EventSource(`/api/events/${sessionId}`)
-  es.addEventListener('agent', (e) => {
+  const es = new EventSource(`/api/events/${sessionId}${q({ run_id: runId, after })}`)
+  es.onopen = () => onConnection(true)
+  es.addEventListener('agent', (message) => {
+    let event: WireEvent
     try {
-      const event = JSON.parse((e as MessageEvent).data)
-      if (event.type === 'done') {
-        es.close()
-        onEnd()
-        return
-      }
-      onEvent(event)
+      event = JSON.parse((message as MessageEvent).data)
     } catch {
-      /* 忽略解析失败的分片 */
+      es.close()
+      onEnd(true)
+      return
     }
+    if (event.type === 'done' || event.type === 'stale') {
+      es.close()
+      onEnd(event.type === 'stale')
+      return
+    }
+    onEvent(event)
   })
   es.onerror = () => {
-    // 正常结束走 done 哨兵(上方主动 close);这里兜底网络级断亡。
-    // 注意:服务端流正常结束时浏览器是自动重连(readyState=CONNECTING),不是 CLOSED——
-    // 判断 CLOSED 才算结束只对"连接彻底死亡"成立,不能作为流的常规结束信号。
-    if (es.readyState === EventSource.CLOSED) onEnd()
+    onConnection(false)
+    if (es.readyState === EventSource.CLOSED) onEnd(true)
   }
   return () => es.close()
 }

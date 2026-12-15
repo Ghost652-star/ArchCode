@@ -101,4 +101,8 @@ def unified_diff_snippet(old_text: str, new_text: str, *, max_lines: int = 80) -
         return ""
     if len(diff) > max_lines:
         diff = diff[:max_lines] + [f"... (diff truncated, {len(diff) - max_lines} more lines)\n"]
-    return "".join(diff)
+    # difflib 保留原始行尾。无末尾换行时仍需分隔相邻的删除行和新增行。
+    return "".join(
+        line if line.endswith("\n") else line + "\n\\ No newline at end of file\n"
+        for line in diff
+    )
