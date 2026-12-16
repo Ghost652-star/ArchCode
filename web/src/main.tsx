@@ -7,8 +7,23 @@ import './app.css'
 
 import { initAppearance } from './appearance'
 
-initAppearance()
 
+async function boot() {
+  if ('__TAURI_INTERNALS__' in window) {
+    const url = '/api/desktop/state'
+    try {
+      const saved = await (await fetch(url)).json() as Record<string,string>
+      for (const [k,v] of Object.entries(saved)) if(k.startsWith('ac-')) localStorage.setItem(k,v)
+      let last = JSON.stringify(saved)
+      const save = () => {
+        const next = JSON.stringify(Object.fromEntries(Object.keys(localStorage).filter(k=>k.startsWith('ac-')).map(k=>[k,localStorage.getItem(k)])))
+        if (next !== last && navigator.sendBeacon(url,next)) last=next
+      }
+      window.setInterval(save,500)
+      window.addEventListener('pagehide',save)
+    } catch { console.warn('桌面状态恢复失败') }
+  }
+initAppearance()
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <ErrorBoundary>
@@ -16,3 +31,6 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
     </ErrorBoundary>
   </React.StrictMode>,
 )
+
+}
+void boot()

@@ -36,7 +36,7 @@ const titles: Record<string, string> = {
 }
 const labels: Record<string, string> = {
   running: '运行中', completed: '已完成', failed: '失败', interrupted: '已中断',
-  waiting: '等待确认', pending: '待处理', queued: '排队中', cancelled: '已取消',
+  waiting: '等待确认', pending: '待处理', queued: '排队中', rate_limited:'限流等待', retrying:'等待重试', cancelled: '已取消',
 }
 const fileLabels = { reference: '用户引用', read: '已读取', write: '已修改' }
 const nameOf = (path: string) => path.replaceAll('\\', '/').split('/').pop() || path

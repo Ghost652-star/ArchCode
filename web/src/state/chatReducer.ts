@@ -190,7 +190,7 @@ export function appendEvent(list: Item[], event: WireEvent, runStart: number) {
       const wait = Number(event['wait'] ?? 0)
       list.push({
         kind: 'notice',
-        text: `请求失败，${wait > 0 ? `${wait}s 后` : ''}自动重试：${String(event['reason'] ?? '')}`,
+        text: String(event['reason'] ?? '') + (wait > 0 ? ' · 等待 ' + wait + ' 秒' : ''),
       })
       break
     }

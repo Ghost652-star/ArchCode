@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import json
 from pathlib import Path
 
 
@@ -12,12 +14,26 @@ def application_root() -> Path:
 
 def application_data_dir() -> Path:
     """返回当前 ArchCode 环境的用户级数据目录。"""
+    if os.environ.get("ARCHCODE_RUNTIME") == "desktop":
+        root = Path(os.environ["ARCHCODE_DATA_DIR"])
+        if not root.is_absolute() or not root.is_dir():
+            raise ValueError("桌面数据目录不可用")
+        return root
     return application_root() / ".archcode"
 
 
 def project_data_dir(work_dir: str | Path) -> Path:
     """返回启动时指定工作项目的数据目录。"""
-    return Path(work_dir).resolve() / ".archcode"
+    project = Path(work_dir).resolve()
+    if os.environ.get("ARCHCODE_RUNTIME") == "desktop":
+        config = application_data_dir() / "storage.json"
+        if config.exists():
+            target = json.loads(config.read_text("utf8")).get("projects", {}).get(os.path.normcase(str(project)))
+            if target:
+                if not Path(target).is_absolute() or not Path(target).is_dir():
+                    raise ValueError("项目数据目录不可用")
+                return Path(target)
+    return project / ".archcode"
 
 
 def project_skills_dir(work_dir: str | Path) -> Path:

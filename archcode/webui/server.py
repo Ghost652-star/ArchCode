@@ -430,6 +430,16 @@ def api_sessions_search(workspace: str | None = None, q: str = "", limit: int = 
 # ── 端点:对话运行(chat 启动式 + 事件订阅 + 中断)──────────────────────
 
 
+def _refresh_model(rt):
+    if rt.model_choice:
+        try:
+            rt.apply_model_choice()
+            return
+        except ValueError:
+            rt.model_choice = None
+    rt.agent._client = create_client(rt.workspace.resolve_provider())
+
+
 async def _run_session_message(rt: SessionRuntime, text: str, references=()) -> None:
     """会话运行任务:事件进通道,浏览器断开不影响;结束自行收尾。
 
@@ -438,6 +448,9 @@ async def _run_session_message(rt: SessionRuntime, text: str, references=()) -> 
     不断线);出错或用户中止时放弃剩余队列。
     """
     assert STATE is not None
+    from archcode.llm.scheduler import report
+    channel = rt.events
+    report.set(lambda reason, wait: channel.publish({"type":"retry","reason":reason,"wait":round(wait,1)}))
     async with rt.lock:
         assert rt.events is not None
         try:
@@ -476,6 +489,9 @@ async def _run_session_message(rt: SessionRuntime, text: str, references=()) -> 
                 # 换脑通知:实际生成模型变了(会话级切换/重置)时,往对话注入
                 # 一条持久化的 user 通知——LLM 知道上文换过脑,UI 渲染成
                 # 分隔条;首条消息不发。
+                if getattr(rt, "refresh_provider", False):
+                    _refresh_model(rt)
+                    rt.refresh_provider = False
                 cur_model = getattr(rt.agent._client, "model", "") or ""
                 if rt.last_used_model is not None and cur_model != rt.last_used_model:
                     rt.conversation.add_user(
@@ -578,6 +594,8 @@ async def api_chat(body: dict):
     message_id = str(body.get("client_message_id") or "").strip()
     if message_id and message_id in rt.accepted_messages:
         return {**rt.accepted_messages[message_id], "duplicate": True, "session_id": rt.session_id}
+    if getattr(rt.agent._client, "_client", True) is None:
+        raise HTTPException(422,"未配置 API Key，请在设置 → 模型中编辑当前供应商并保存")
     refs = body.get("references", [])
     if not isinstance(refs, list) or len(refs) > 256:
         raise HTTPException(400, "引用文件列表无效或超过 256 项")
@@ -962,6 +980,28 @@ def api_tasks(session_id: str):
 # ── 端点:以下是模型/权限/技能/子Agent/设置/文件 ──
 
 
+@app.post("/api/provider-test")
+async def test_connection(body: dict):
+    from archcode.config import _parse_provider, ConfigError
+    from archcode.conversation.manager import ConversationManager
+    from archcode.llm.client import LLMError
+    try:
+        p = _parse_provider({**body, "request_policy":{"retry_enabled":False}})
+        p.max_output_tokens = 32
+        conversation = ConversationManager()
+        conversation.add_user("Reply OK")
+        async with asyncio.timeout(30):
+            async for _ in create_client(p).stream(conversation):
+                pass
+        return {"ok": True}
+    except LLMError as exc:
+        raise HTTPException(400, str(exc)[:150]) from None
+    except TimeoutError:
+        raise HTTPException(504, "连接超时") from None
+    except (ConfigError, TypeError, ValueError):
+        raise HTTPException(400, "请检查模型参数") from None
+
+
 @app.get("/api/model")
 def api_model():
     assert STATE is not None
@@ -971,6 +1011,7 @@ def api_model():
         provider = STATE.providers[0]
         STATE.registry.default_provider_name = provider.name
     return {
+        "configured": bool(provider and provider.resolve_api_key() and not provider.resolve_api_key().startswith("$"+"{")),
         "current": provider.model if provider else "",
         "providers": [
             {"name": p.name, "model": p.model, "protocol": p.protocol}
@@ -1205,7 +1246,7 @@ def _settings_workspace(workspace: str | None) -> Path:
 
 @app.get("/api/settings/{scope}")
 def api_settings_get(scope: str, workspace: str | None = None):
-    path = _scope_path(scope, _settings_workspace(workspace))
+    path = _scope_path(scope, Path.cwd() if scope == "user" else _settings_workspace(workspace))
     if not path.exists():
         return {"path": str(path), "data": {}, "exists": False}
     data = _yaml.load(path.read_text(encoding="utf-8"))
@@ -1214,7 +1255,7 @@ def api_settings_get(scope: str, workspace: str | None = None):
 
 @app.put("/api/settings/{scope}")
 def api_settings_put(scope: str, body: dict, workspace: str | None = None):
-    path = _scope_path(scope, _settings_workspace(workspace))
+    path = _scope_path(scope, Path.cwd() if scope == "user" else _settings_workspace(workspace))
     key = (body or {}).get("key")
     items = (body or {}).get("items")
     if key not in ("providers", "mcp_servers", "hooks") or not isinstance(items, list):
@@ -1235,13 +1276,36 @@ def api_settings_put(scope: str, body: dict, workspace: str | None = None):
         data = _yaml.load(path.read_text(encoding="utf-8")) or {}
     else:
         data = {}
+    if key == "providers":
+        if scope == "user" and not items:
+            raise HTTPException(400,"请至少保留一个用户模型")
+        from archcode.config import _parse_provider, ConfigError
+        from archcode.llm.scheduler import policy
+        try:
+            for item in items:
+                policy(_parse_provider(item).request_policy)
+        except (ValueError, TypeError, AttributeError, ConfigError):
+            raise HTTPException(400,"模型配置或并发参数无效")
     data[key] = items
     import io
 
     buf = io.StringIO()
     _yaml.dump(data, buf)
     path.write_text(buf.getvalue(), encoding="utf-8")
-    restart_required = key in ("providers", "mcp_servers")
+    if key == "providers":
+        from archcode.config import load_config
+        from archcode.paths import application_data_dir
+        if path == application_data_dir() / "config.yaml":
+            STATE.providers = load_config(path).providers
+        for ws in _registry().workspaces.values():
+            ws.providers = ws.config.providers = load_config(project_dir=ws.work_dir).providers
+            ws.protocol = ws.providers[0].protocol
+        for rt in _registry().sessions.values():
+            if not rt.running:
+                _refresh_model(rt)
+            else:
+                rt.refresh_provider = True
+    restart_required = key == "mcp_servers"
     return {"ok": True, "restart_required": restart_required}
 
 

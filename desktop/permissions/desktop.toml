@@ -1,0 +1,4 @@
+[[permission]]
+identifier = "allow-desktop"
+description = "Main window controls, notifications and release downloads"
+commands.allow = ["desktop"]

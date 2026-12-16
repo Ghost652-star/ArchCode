@@ -40,7 +40,7 @@ export interface FileAccess {
 }
 
 export function isActive(t: Task) {
-  return ['running', 'waiting', 'queued', 'pending'].includes(t.status)
+  return ['running', 'waiting', 'queued', 'pending', 'rate_limited', 'retrying'].includes(t.status)
 }
 
 export function taskGroups(tasks: Task[]) {

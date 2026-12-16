@@ -1,0 +1,13 @@
+.ac-title{display:flex;height:34px;background:var(--ac-bg-base);border-bottom:1px solid var(--ac-border-l2);user-select:none}
+.ac-title div{flex:1;padding:8px 16px;font-size:12px;color:var(--ac-label-secondary)}
+.ac-title button{width:46px;display:grid;place-items:center}
+.ac-title button:hover,.ac-system button:hover{background:var(--ac-border-l2)}
+.ac-title button:last-child:hover{background:#c42b38;color:white}
+.ac-system{max-width:720px;font-size:14px}
+.ac-system section,.ac-system label{display:block;padding:18px 0;border-bottom:1px solid var(--ac-border-l2)}
+.ac-system span,.ac-system select,.ac-system input{float:right}
+.ac-system p,.ac-system small{white-space:pre-wrap;overflow-wrap:anywhere;color:var(--ac-label-secondary);margin:7px 0}
+.ac-system button,.ac-system select{border:1px solid var(--ac-border-l2);border-radius:8px;padding:6px 12px;margin:8px 8px 0 0}
+.ac-system select{margin:0;background:var(--ac-bg-base);color:inherit}
+.ac-system input{accent-color:var(--ac-brand-400);width:18px;height:18px}
+.ac-system progress{width:100%}

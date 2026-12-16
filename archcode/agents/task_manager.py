@@ -193,6 +193,11 @@ class TaskManager:
             return
         with task_scope(task_id):  # 关联列:本任务协程内的日志行都带 task id
             try:
+                from archcode.llm.scheduler import report
+                def update(reason, wait):
+                    bg.wait_reason = reason
+                    bg.wait_until = time.monotonic() + wait
+                report.set(update)
                 bg.result = await bg.agent.run_to_completion(bg.task)
                 bg.status = "completed"
             except asyncio.CancelledError:
@@ -280,7 +285,12 @@ class SubAgentRunner:
     async def run_to_completion(self, task: str) -> str:
         if self._inject_task:
             self._conversation.add_user(task)
-        result = await self.agent.run_to_completion("", self._conversation)
+        from archcode.llm.scheduler import child
+        token = child.set(True)
+        try:
+            result = await self.agent.run_to_completion("", self._conversation)
+        finally:
+            child.reset(token)
         self.total_input_tokens = int(getattr(self.agent, "total_input_tokens", 0) or 0)
         self.total_output_tokens = int(getattr(self.agent, "total_output_tokens", 0) or 0)
         return result

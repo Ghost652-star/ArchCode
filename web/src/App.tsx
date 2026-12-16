@@ -1,3 +1,4 @@
+import {desktop,DesktopBar} from './Desktop'
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api } from './api'
 import { useSessions } from './hooks/useSessions'
@@ -138,6 +139,12 @@ export default function App() {
     closeDrawers()
     setSettingsOpen(true)
   }
+  const [setup, setSetup] = useState(false)
+  useEffect(() => {
+    if ('__TAURI_INTERNALS__' in window && !localStorage.getItem('ac-welcome'))
+      fetch('/api/model').then(r => r.json()).then(m => setSetup(m.configured === false)).catch(()=>{})
+  }, [])
+  function dismissSetup() { localStorage.setItem('ac-welcome','1'); setSetup(false) }
   function openSettings() { openSettingsPage('models') }
   function showPalette(prefix = '') {
     closeDrawers()
@@ -188,10 +195,16 @@ export default function App() {
     ? activeWorkspace.split(/[\\/]/).filter(Boolean).pop() ?? ''
     : ''
 
-  return (
+  return (<>
+    {desktop&&<DesktopBar busy={!!runningIds.length} permission={!!permission} failed={!!statusById[openId||'']?.failed} action={id=>{
+      if(id==='new')newSession()
+      if(id==='settings')openSettings()
+      if(id==='updates')openSettingsPage('updates')
+      if(id==='pick')api.pickDirectory().then(r=>r.path&&addWorkspace(r.path)).catch(e=>notify(String(e)))
+    }}/>}
     <div
       className={styles.frame}
-      style={{ gridTemplateColumns }}
+      style={{ gridTemplateColumns,height:desktop?"calc(100% - 34px)":undefined }}
       data-dragging={dragging || undefined}
       data-animating={animating || undefined}
     >
@@ -385,6 +398,12 @@ export default function App() {
             onNew={newSession} onSidebar={toggleSidebarCollapsed} onSettings={openSettingsPage} />
         </Suspense>
       )}
+      {setup && <dialog open style={{position:'fixed',top:'26%',zIndex:1000,borderRadius:16,padding:30,maxWidth:440,boxShadow:'0 12px 80px #0004',border:'1px solid #8884'}}>
+        <h2>欢迎使用 ArchCode</h2>
+        <p style={{margin:'18px 0'}}>在用户设置中编辑默认模型，填写服务地址、模型名和 API Key。也可以先打开项目，浏览文件和 Git 差异。</p>
+        <button style={{padding:10,background:'#3366dc',color:'white',borderRadius:8}} onClick={()=>{dismissSetup();openSettings()}}>配置模型</button>
+        <button style={{padding:10}} onClick={dismissSetup}>稍后设置</button>
+      </dialog>}
       {settingsOpen && (
         <Suspense fallback={<div className={styles.toast} role="status">正在加载设置…</div>}>
           <SettingsPanel initialSection={section}
@@ -396,7 +415,7 @@ export default function App() {
           />
         </Suspense>
       )}
-    </div>
+    </div></>
   )
 }
 

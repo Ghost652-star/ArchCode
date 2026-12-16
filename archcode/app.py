@@ -292,7 +292,8 @@ class ArchCodeApp(App):
         """
         t = RichText()
         t.append(" /\\_/\\    ", style="bold color(99)")
-        t.append("ArchCode v0.1.0\n", style="color(242)")
+        from archcode import __version__
+        t.append(f"ArchCode v{__version__}\n", style="color(242)")
         t.append("( •.• )   ", style="bold color(99)")
         t.append(f"{self._model_name}\n", style="color(242)")
         t.append(" > ^ <    ", style="bold color(99)")

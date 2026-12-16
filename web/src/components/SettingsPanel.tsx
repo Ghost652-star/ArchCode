@@ -1,3 +1,5 @@
+import {desktop,DesktopPanel} from '../Desktop'
+import {HardDrive,Monitor,Activity,Info} from 'lucide-react'
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { Bot, Cable, Check, ChevronRight, Cpu, Palette, Puzzle, RefreshCw, ShieldCheck, Workflow, X } from 'lucide-react'
 import { accents, codeFonts, defaults, getAppearance, setAppearance, type Appearance } from '../appearance'
@@ -6,7 +8,7 @@ import { groupHooks, validAddress, mcpEntry, validatePairs, type Transport, type
 import styles from './SettingsPanel.module.css'
 
 type Scope = 'user' | 'project'
-type Section = 'models' | 'mcp' | 'skills' | 'agents' | 'hooks' | 'permissions' | 'appearance'
+type Section = 'models' | 'mcp' | 'skills' | 'agents' | 'hooks' | 'permissions' | 'appearance' | 'storage' | 'behavior' | 'diagnostics' | 'updates'
 
 const SECTIONS = [
   { id: 'models', label: '模型', icon: Cpu, group: '连接', desc: '配置模型供应商、接口地址和可用模型。' },
@@ -16,6 +18,10 @@ const SECTIONS = [
   { id: 'hooks', label: 'Hooks', icon: Workflow, desc: '在指定事件发生时自动执行操作。' },
   { id: 'permissions', label: '权限', icon: ShieldCheck, desc: '选择当前会话执行操作时的确认方式。' },
   { id: 'appearance', label: '外观', icon: Palette, group: '偏好', desc: '更改即时生效，保存在当前浏览器中。' },
+  {id:'behavior',label:'桌面行为',icon:Monitor,desc:'窗口关闭方式与后台通知'},
+  {id:'storage',label:'存储与数据',icon:HardDrive,desc:'各项目独立保存。迁移前请等待任务完成，并选择空目录。'},
+  {id:'diagnostics',label:'诊断中心',icon:Activity,group:'系统',desc:'仅导出运行摘要与错误类别，不包含密钥和会话。'},
+  {id:'updates',label:'关于与更新',icon:Info,desc:'从 GitHub Releases 获取正式版本。'},
 ] as const
 
 export interface AgentDefInfo {
@@ -46,7 +52,7 @@ export default function SettingsPanel({
   workspace: string
   sessionId: string | null
 }) {
-  const [scope, setScope] = useState<Scope>('project')
+  const [scope, setScope] = useState<Scope>('__TAURI_INTERNALS__' in window ? 'user' : 'project')
   const [section, setSection] = useState<Section>(() => SECTIONS.find(s => s.id === initialSection)?.id ?? 'models')
   const [data, setData] = useState<Record<string, unknown>>({})
   const [userData, setUserData] = useState<Record<string, unknown>>({})
@@ -240,7 +246,7 @@ export default function SettingsPanel({
         </div>
         <div className={styles.body}>
           <nav className={styles.nav} aria-label="设置分类">
-            {SECTIONS.map((s) => (
+            {SECTIONS.filter(s=>desktop||!["behavior","storage","diagnostics","updates"].includes(s.id)).map((s) => (
               <Fragment key={s.id}>
                 {'group' in s && <span className={styles.group}>{s.group}</span>}
                 <button
@@ -280,6 +286,7 @@ export default function SettingsPanel({
               <h2>{active.label}</h2>
               <span>{active.desc}</span>
             </div>
+            {desktop && ["storage","behavior","diagnostics","updates"].includes(section) && <DesktopPanel section={section} workspace={workspace}/>}
             {savedPath && <div className={styles.hint}>已写入 {savedPath}</div>}
             {diagnostics.map((msg, i) => <div key={i} className={styles.errorText}>{msg}</div>)}
             {saveError && <div role="alert" className={styles.errorText}>{saveError}</div>}
@@ -555,6 +562,9 @@ function ProviderSection({
 }) {
   type Editing = { source: 'current' | 'other'; idx: number } | 'new'
   const [editing, setEditing] = useState<Editing | null>(null)
+  const defaults = {max_concurrent:2,requests_per_minute:0,max_retries:5,retry_initial_seconds:2,retry_max_seconds:60,prioritize_main_agent:true,retry_enabled:true}
+  const [limits, setLimits] = useState(defaults)
+  const [testResult,setTestResult] = useState('')
   const [clearKey, setClearKey] = useState(false)
   const [form, setForm] = useState({
     name: '',
@@ -569,6 +579,9 @@ function ProviderSection({
   const set = (k: string, v: string | boolean) => setForm((f) => ({ ...f, [k]: v }))
 
   const startEdit = (source: 'current' | 'other', idx: number | 'new') => {
+    setTestResult('')
+    const row = idx === 'new' ? null : (source==='current' ? items : readOnlyItems)[idx]
+    setLimits({...defaults,...(row?.request_policy as Partial<typeof defaults>)})
     setClearKey(false)
     if (idx !== 'new') setEditing({ source, idx })
     else setEditing('new')
@@ -616,9 +629,10 @@ function ProviderSection({
       const success = await (source === 'current' ? onSave : onSaveOther)(next)
       if (success) setEditing(null)
     }
-    const save = () => {
+    const save = (testing=false) => {
       const entry: Record<string, unknown> = {
         ...original,
+        request_policy:limits,
         name: form.name.trim(),
         protocol: form.protocol,
         base_url: form.base_url.trim(),
@@ -627,6 +641,12 @@ function ProviderSection({
         max_output_tokens: parseInt(form.max_output_tokens, 10) || 16384,
         context_window: parseInt(form.context_window, 10) || 0,
         thinking: form.thinking,
+      }
+      if(testing){
+        setTestResult('连接中…')
+        fetch('/api/provider-test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(entry)})
+          .then(async r=>setTestResult(r.ok?'连接成功':(await r.json()).detail || '连接失败')).catch(()=>setTestResult('网络异常'))
+        return
       }
       void persist(isNew ? [...originList, entry] : originList.map((p, j) => j === editing.idx ? entry : p))
     }
@@ -726,6 +746,14 @@ function ProviderSection({
             />
           </div>
           {error && <div className={styles.errorText}>{error}</div>}
+          <details style={{margin:'12px 0'}}>
+            <summary>高级请求设置</summary>
+            {(Object.keys(defaults) as (keyof typeof defaults)[]).map((k,i)=>
+              <label key={k} style={{display:'flex',justifyContent:'space-between',padding:'6px 0'}}>
+              {['最大并发','每分钟请求数（0 不限）','最多重试次数','初始等待秒数','最大退避秒数','优先主 Agent','自动重试'][i]}
+              {typeof limits[k]==='boolean'?<input type="checkbox" checked={Boolean(limits[k])} onChange={e=>setLimits({...limits,[k]:e.target.checked})}/>:
+              <input type="number" min={0} style={{width:80}} value={Number(limits[k])} onChange={e=>setLimits({...limits,[k]:Number(e.target.value)})}/>}</label>)}
+          </details>
           <div className={styles.editActions}>
             {!isNew && (
               <button
@@ -740,6 +768,8 @@ function ProviderSection({
                 删除
               </button>
             )}
+            <button type="button" disabled={!!error || testResult==='连接中…'} onClick={()=>save(true)}>测试连接</button>
+            <span>{testResult}</span>
             <span className={styles.spring} />
             <button type="button" className={styles.cancelBtn} onClick={() => setEditing(null)}>
               取消
@@ -748,14 +778,14 @@ function ProviderSection({
               type="button"
               className={styles.addBtn}
               disabled={!!error}
-              onClick={save}
+              onClick={()=>save()}
             >
               保存
             </button>
           </div>
         </div>
         <div className={styles.hint}>
-          配置写入{scopeLabel}级 config.yaml，重启 ArchCode 后生效。
+          配置写入{scopeLabel}级 config.yaml，空闲会话立即生效。
         </div>
       </div>
     )

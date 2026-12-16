@@ -222,6 +222,11 @@ class ActivityStore:
         bg = self._live.get(task_id)
         result["cancellable"] = bool(bg and bg.cancel)
         if bg:
+            if getattr(bg, "wait_reason", ""):
+                result["status"] = ("retrying" if "重试" in bg.wait_reason else
+                                    "rate_limited" if "限流" in bg.wait_reason else "queued")
+                remaining = max(0, int(bg.wait_until - time.monotonic() + .99))
+                result["activity"] = bg.wait_reason + (f" · {remaining}s" if remaining else "")
             result.update(elapsed=time.monotonic() - bg.start_time,
                           input_tokens=bg.progress.input_tokens, output_tokens=bg.progress.output_tokens)
         return result

@@ -29,7 +29,13 @@ from archcode.llm.serializer import (
 logger = logging.getLogger(__name__)
 
 
+from .scheduler import scheduled, retry_after
+
 class LLMError(Exception):
+    pass
+
+
+class TemporaryError(LLMError):
     pass
 
 
@@ -39,7 +45,14 @@ def _status_error(error) -> LLMError:
     if error.status_code == 400 and "message content cannot be empty" in message.lower():
         message = "message content cannot be empty（模型服务拒绝了空消息）"
     logger.warning("llm api error: HTTP %s", error.status_code)
-    return LLMError(f"API error ({error.status_code}): {message}")
+    code = error.status_code
+    if code in (408,500,502,503,504):
+        return TemporaryError(f"模型服务暂时不可用 ({code})")
+    if is_prompt_too_long_error(message):
+        return LLMError("context length exceeded")
+    if "message content cannot be empty" in message:
+        return LLMError("message content cannot be empty（模型服务拒绝了空消息）")
+    return LLMError(f"模型请求失败 ({code})，请检查请求参数、模型权限与服务地址")
 
 
 class AuthenticationError(LLMError):
@@ -134,13 +147,12 @@ class AnthropicClient(LLMClient):
         self.thinking = config.thinking
         self.max_output_tokens = config.max_output_tokens or 4096
         api_key = config.resolve_api_key()
-        if not api_key:
-            raise AuthenticationError(
-                "Anthropic API key not found. "
-                "Set it in .archcode/config.yaml or via ANTHROPIC_API_KEY."
-            )
+        self._provider = config
+        if not api_key or api_key.startswith("$"+"{"):
+            self._client = None
+            return
         self._client = AsyncAnthropic(
-            api_key=api_key,
+            api_key=api_key, max_retries=0,
             base_url=config.base_url.rstrip("/"),
         )
 
@@ -160,6 +172,7 @@ class AnthropicClient(LLMClient):
                 return size
         return 200_000
 
+    @scheduled
     async def stream(
         self,
         conversation: ConversationManager,
@@ -256,18 +269,14 @@ class AnthropicClient(LLMClient):
                     cache_creation=getattr(usage, "cache_creation_input_tokens", 0) or 0,
                 )
         except _anthropic.AuthenticationError as e:
-            logger.error("llm auth error: %s", e)
-            raise AuthenticationError(f"Invalid API key: {e}") from e
+            raise AuthenticationError("模型鉴权失败，请检查 API Key") from None
         except _anthropic.RateLimitError as e:
-            retry = e.response.headers.get("retry-after") if e.response else None
-            logger.warning("llm rate limited: %s", e)
-            raise RateLimitError(
-                f"Rate limited. {f'Retry after {retry}s.' if retry else 'Please wait.'}",
-                retry_after=float(retry) if retry else None,
-            ) from e
-        except _anthropic.APIConnectionError as e:
-            logger.warning("llm network error: %s", e)
-            raise NetworkError(f"Network error: {e}") from e
+            if any(v in str(e).lower() for v in ("insufficient_quota","insufficient balance","余额不足","quota_exhausted")):
+                raise LLMError("账户额度不足，请检查余额或套餐") from None
+            delay = retry_after(e.response.headers.get("retry-after") if e.response is not None else None)
+            raise RateLimitError("模型服务限流 (429)", delay) from None
+        except _anthropic.APIConnectionError:
+            raise NetworkError("模型网络连接失败") from None
         except _anthropic.APIStatusError as e:
             raise _status_error(e) from None
 
@@ -295,13 +304,12 @@ class OpenAIClient(LLMClient):
         self._config_window = config.context_window or 0
         self.max_output_tokens = config.max_output_tokens or 4096
         api_key = config.resolve_api_key()
-        if not api_key:
-            raise AuthenticationError(
-                "OpenAI API key not found. "
-                "Set it in .archcode/config.yaml or via OPENAI_API_KEY."
-            )
+        self._provider = config
+        if not api_key or api_key.startswith("$"+"{"):
+            self._client = None
+            return
         self._client = AsyncOpenAI(
-            api_key=api_key,
+            api_key=api_key, max_retries=0,
             base_url=config.base_url.rstrip("/"),
         )
 
@@ -319,6 +327,7 @@ class OpenAIClient(LLMClient):
                 return size
         return 128_000  # GPT 兜底
 
+    @scheduled
     async def stream(
         self,
         conversation: ConversationManager,
@@ -403,20 +412,14 @@ class OpenAIClient(LLMClient):
                         cache_creation=0,
                     )
         except _openai.AuthenticationError as e:
-            logger.error("llm auth error: %s", e)
-            raise AuthenticationError(f"Invalid API key: {e}") from e
+            raise AuthenticationError("模型鉴权失败，请检查 API Key") from None
         except _openai.RateLimitError as e:
-            retry = None
-            if hasattr(e, "response") and e.response is not None:
-                retry = e.response.headers.get("retry-after")
-            logger.warning("llm rate limited: %s", e)
-            raise RateLimitError(
-                f"Rate limited. {f'Retry after {retry}s.' if retry else 'Please wait.'}",
-                retry_after=float(retry) if retry else None,
-            ) from e
-        except _openai.APIConnectionError as e:
-            logger.warning("llm network error: %s", e)
-            raise NetworkError(f"Network error: {e}") from e
+            if any(v in str(e).lower() for v in ("insufficient_quota","insufficient balance","余额不足","quota_exhausted")):
+                raise LLMError("账户额度不足，请检查余额或套餐") from None
+            delay = retry_after(e.response.headers.get("retry-after") if e.response is not None else None)
+            raise RateLimitError("模型服务限流 (429)", delay) from None
+        except _openai.APIConnectionError:
+            raise NetworkError("模型网络连接失败") from None
         except _openai.APIStatusError as e:
             raise _status_error(e) from None
 
@@ -448,13 +451,12 @@ class OpenAICompatClient(LLMClient):
         self._config_window = config.context_window or 0
         self.max_output_tokens = config.max_output_tokens or 4096
         api_key = config.resolve_api_key()
-        if not api_key:
-            raise AuthenticationError(
-                "API key not found. "
-                "Set it in .archcode/config.yaml or via OPENAI_API_KEY."
-            )
+        self._provider = config
+        if not api_key or api_key.startswith("$"+"{"):
+            self._client = None
+            return
         self._client = AsyncOpenAI(
-            api_key=api_key,
+            api_key=api_key, max_retries=0,
             base_url=config.base_url.rstrip("/"),
         )
 
@@ -488,6 +490,7 @@ class OpenAICompatClient(LLMClient):
             )
         return converted
 
+    @scheduled
     async def stream(
         self,
         conversation: ConversationManager,
@@ -595,20 +598,14 @@ class OpenAICompatClient(LLMClient):
             if not saw_usage_end:
                 yield StreamEnd(stop_reason="end_turn")
         except _openai.AuthenticationError as e:
-            logger.error("llm auth error: %s", e)
-            raise AuthenticationError(f"Invalid API key: {e}") from e
+            raise AuthenticationError("模型鉴权失败，请检查 API Key") from None
         except _openai.RateLimitError as e:
-            retry = None
-            if hasattr(e, "response") and e.response is not None:
-                retry = e.response.headers.get("retry-after")
-            logger.warning("llm rate limited: %s", e)
-            raise RateLimitError(
-                f"Rate limited. {f'Retry after {retry}s.' if retry else 'Please wait.'}",
-                retry_after=float(retry) if retry else None,
-            ) from e
-        except _openai.APIConnectionError as e:
-            logger.warning("llm network error: %s", e)
-            raise NetworkError(f"Network error: {e}") from e
+            if any(v in str(e).lower() for v in ("insufficient_quota","insufficient balance","余额不足","quota_exhausted")):
+                raise LLMError("账户额度不足，请检查余额或套餐") from None
+            delay = retry_after(e.response.headers.get("retry-after") if e.response is not None else None)
+            raise RateLimitError("模型服务限流 (429)", delay) from None
+        except _openai.APIConnectionError:
+            raise NetworkError("模型网络连接失败") from None
         except _openai.APIStatusError as e:
             raise _status_error(e) from None
 
