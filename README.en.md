@@ -1,5 +1,7 @@
 # ArchCode
 
+**[Download for Windows x64 · v0.3.0](https://github.com/Ghost652-star/ArchCode/releases/download/v0.3.0/ArchCode-0.3.0-windows-x64-setup.exe)** · [Release notes and SHA256 checksums](https://github.com/Ghost652-star/ArchCode/releases/tag/v0.3.0)
+
 [简体中文](README.md) · [Windows releases](https://github.com/Ghost652-star/ArchCode/releases) · [Technical reference in Chinese](REFERENCE.md)
 
 ArchCode is a Python coding assistant for local projects. Run it in a terminal, a browser, or a Windows desktop window. Delegate tasks to multiple agents, inspect tool activity, and review changes in a read-only Git panel.
@@ -10,7 +12,7 @@ The screenshot uses a temporary repository and simulated model responses.
 
 ## Windows desktop
 
-When available, download the Windows x64 installer from Releases. It requires WebView2. Choose separate installation and data directories. Open a project and configure your provider under Settings → Models before sending your first message.
+Download the Windows x64 installer from the [latest release](https://github.com/Ghost652-star/ArchCode/releases/latest). It requires WebView2. Choose separate installation and data directories. Open a project and configure your provider under Settings → Models before sending your first message.
 
 The installer is unsigned. Verify the source and check the published SHA256 before installation. Updates require confirmation.
 

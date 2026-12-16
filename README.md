@@ -1,5 +1,7 @@
 # ArchCode
 
+**[下载 Windows x64 安装包 · v0.3.0](https://github.com/Ghost652-star/ArchCode/releases/download/v0.3.0/ArchCode-0.3.0-windows-x64-setup.exe)** · [发行说明与 SHA256 校验文件](https://github.com/Ghost652-star/ArchCode/releases/tag/v0.3.0)
+
 [English](README.en.md) · [Windows 桌面版](#windows-桌面版) · [源码运行](#源码运行) · [架构](#架构) · [配置手册](REFERENCE.md#配置)
 
 ArchCode 是一个用 Python 实现的 AI 编程助手。你可以在 Windows 桌面、浏览器或终端打开本地项目，安排多个 Agent 并行阅读代码，再对照工具记录和 Git 差异审查结果。
@@ -10,7 +12,7 @@ ArchCode 是一个用 Python 实现的 AI 编程助手。你可以在 Windows �
 
 ## Windows 桌面版
 
-前往 [GitHub Releases](https://github.com/Ghost652-star/ArchCode/releases) 查找 Windows x64 安装包。若尚无公开版本，可按下方步骤从源码运行或[自行构建](#构建与发布)。
+从 [GitHub Releases](https://github.com/Ghost652-star/ArchCode/releases/latest) 获取最新版本，也可以按下方步骤从源码运行或[自行构建](#构建与发布)。
 
 1. 运行 `ArchCode-<版本>-windows-x64-setup.exe`，分别选择程序目录和用户数据目录。需要 Windows WebView2 运行环境。
 2. 打开工作区。没有 API Key 也能浏览文件、查看 Git 和创建空白会话。
