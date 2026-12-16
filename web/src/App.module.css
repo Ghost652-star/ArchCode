@@ -228,7 +228,7 @@
   .mainTitle { max-width: 35%; }
 }
 @media (height < 590px) {
-  .intro svg, .suggestions { display: none; }
+  .intro img, .suggestions { display: none; }
   .intro h1 { margin: 0 0 12px; font-size: 20px; }
   .mainColumn[data-empty] .composerSeat { padding-bottom: 8px; }
 }

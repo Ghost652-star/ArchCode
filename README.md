@@ -1,6 +1,6 @@
 # ArchCode
 
-**[下载 Windows x64 安装包 · v0.3.0](https://github.com/Ghost652-star/ArchCode/releases/download/v0.3.0/ArchCode-0.3.0-windows-x64-setup.exe)** · [发行说明与 SHA256 校验文件](https://github.com/Ghost652-star/ArchCode/releases/tag/v0.3.0)
+**[下载 Windows x64 安装包 · v0.3.1](https://github.com/Ghost652-star/ArchCode/releases/download/v0.3.1/ArchCode-0.3.1-windows-x64-setup.exe)** · [发行说明与 SHA256 校验文件](https://github.com/Ghost652-star/ArchCode/releases/tag/v0.3.1)
 
 [English](README.en.md) · [Windows 桌面版](#windows-桌面版) · [源码运行](#源码运行) · [架构](#架构) · [配置手册](REFERENCE.md#配置)
 

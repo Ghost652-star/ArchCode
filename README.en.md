@@ -1,6 +1,6 @@
 # ArchCode
 
-**[Download for Windows x64 · v0.3.0](https://github.com/Ghost652-star/ArchCode/releases/download/v0.3.0/ArchCode-0.3.0-windows-x64-setup.exe)** · [Release notes and SHA256 checksums](https://github.com/Ghost652-star/ArchCode/releases/tag/v0.3.0)
+**[Download for Windows x64 · v0.3.1](https://github.com/Ghost652-star/ArchCode/releases/download/v0.3.1/ArchCode-0.3.1-windows-x64-setup.exe)** · [Release notes and SHA256 checksums](https://github.com/Ghost652-star/ArchCode/releases/tag/v0.3.1)
 
 [简体中文](README.md) · [Windows releases](https://github.com/Ghost652-star/ArchCode/releases) · [Technical reference in Chinese](REFERENCE.md)
 

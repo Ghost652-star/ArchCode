@@ -1,5 +1,5 @@
 .ac-title{display:flex;height:34px;background:var(--ac-bg-base);border-bottom:1px solid var(--ac-border-l2);user-select:none}
-.ac-title div{flex:1;padding:8px 16px;font-size:12px;color:var(--ac-label-secondary)}
+.ac-title div{display:flex;align-items:center;gap:7px;flex:1;padding:8px 16px;font-size:12px;color:var(--ac-label-secondary)}
 .ac-title button{width:46px;display:grid;place-items:center}
 .ac-title button:hover,.ac-system button:hover{background:var(--ac-border-l2)}
 .ac-title button:last-child:hover{background:#c42b38;color:white}

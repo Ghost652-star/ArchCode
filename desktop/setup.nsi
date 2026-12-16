@@ -3,11 +3,12 @@
 !include LogicLib.nsh
 !include FileFunc.nsh
 Name "ArchCode"
-OutFile "out\ArchCode-0.3.0-windows-x64-setup.exe"
+OutFile "out\ArchCode-0.3.1-windows-x64-setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\ArchCode"
 InstallDirRegKey HKCU "Software\ArchCode" "InstallDirectory"
 RequestExecutionLevel user
-Icon "icons\icon.ico"
+!define MUI_ICON "icons\icon.ico"
+!define MUI_UNICON "icons\icon.ico"
 Var DataRoot
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -60,7 +61,8 @@ Section "ArchCode"
   WriteRegStr HKCU "Software\ArchCode" "InstallDirectory" "$INSTDIR"
   WriteRegStr HKCU "Software\ArchCode" "DataDirectory" "$DataRoot"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ArchCode" "DisplayName" "ArchCode"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ArchCode" "DisplayVersion" "0.3.0"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ArchCode" "DisplayIcon" "$INSTDIR\ArchCode.exe"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ArchCode" "DisplayVersion" "0.3.1"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ArchCode" "UninstallString" '"$INSTDIR\ArchCode-uninstall.exe"'
 SectionEnd
 Section "桌面快捷方式"

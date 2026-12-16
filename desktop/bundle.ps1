@@ -12,8 +12,8 @@ try {
     Add-Content out/remove.nsh 'RMDir "$INSTDIR\backend"'
     & $Compiler /V2 setup.nsi
     if ($LASTEXITCODE) { throw "NSIS failed" }
-    $file = Get-Item out/ArchCode-0.3.0-windows-x64-setup.exe
+    $file = Get-Item out/ArchCode-0.3.1-windows-x64-setup.exe
     (Get-FileHash $file).Hash + "  " + $file.Name | Set-Content out/SHA256SUMS.txt -Encoding ascii
-    @{version="0.3.0";platform="windows-x64";sha256=(Get-FileHash $file).Hash;size=$file.Length;commit=(git rev-parse HEAD)} | ConvertTo-Json | Set-Content out/build-info.json -Encoding utf8
+    @{version="0.3.1";platform="windows-x64";sha256=(Get-FileHash $file).Hash;size=$file.Length;commit=(git rev-parse HEAD)} | ConvertTo-Json | Set-Content out/build-info.json -Encoding utf8
     $file | Select-Object FullName,Length
 } finally { Pop-Location }

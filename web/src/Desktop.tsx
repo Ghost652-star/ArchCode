@@ -39,7 +39,7 @@ export function DesktopBar({busy,permission,failed,action}:{busy:boolean;permiss
     window.addEventListener('desktop-action',listener)
     return ()=>window.removeEventListener('desktop-action',listener)
  },[action,busy])
- return <div className="ac-title"><div onMouseDown={e=>{if(e.button===0)native(e.detail===2?'max':'drag')}}>ArchCode</div>
+ return <div className="ac-title"><div onMouseDown={e=>{if(e.button===0)native(e.detail===2?'max':'drag')}}><img src="/archcode.png" width="16" height="16" alt="" draggable={false} />ArchCode</div>
  {([['min','最小化',Minus],['max','最大化或还原',Square],['close','关闭',X]] as const).map(([id,title,Icon])=><button key={id} title={title} onClick={()=>native(id)}><Icon size={14}/></button>)}</div>
 }
 function Toggle({name,label}:{name:string;label:string}){

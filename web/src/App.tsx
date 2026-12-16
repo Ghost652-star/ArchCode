@@ -276,10 +276,7 @@ export default function App() {
         <div className={styles.composerSeat}>
           <div className={styles.composerStack} ref={stack}>
             {isEmpty && <div className={styles.intro}>
-              <svg width="46" height="46" viewBox="0 0 26 26" fill="none" aria-hidden>
-                <path fill="currentColor" d="M2 23V13a11 11 0 0 1 22 0v10h-5V13a6 6 0 0 0-12 0v10z" />
-                <path fill="var(--ac-brand-ink)" d="M10 23V13a3 3 0 0 1 6 0v10z" />
-              </svg>
+              <img src="/archcode.png" width="46" height="46" alt="" />
               <h1>{openWs ? '想在这个项目里做什么？' : '打开项目，开始编程'}</h1>
             </div>}
             <TodoPanel onPlan={() => showOverview('plan')} todos={session?.todos ?? []} />
