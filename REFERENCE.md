@@ -200,6 +200,8 @@ teams:
 
 ## 配置
 
+以下默认路径适用于源码运行。Windows 安装版使用安装向导指定的用户数据目录。每个项目默认保留各自的 `.archcode/`，桌面版可以单独迁移项目数据。配置导出仅包含模型名、协议、供应商名称和常规服务地址，导入后需要重新填写密钥。
+
 配置文件按优先级合并，后面的文件优先。providers 列表整体替换，hooks 追加合并：
 
 1. `<archcode-root>/.archcode/config.yaml`
@@ -231,6 +233,23 @@ providers:
 ```
 
 `api_key` 支持 `${VAR}` 模板，从环境变量读取（不进 git）。
+
+### 请求调度
+
+在单个供应商条目下可加入以下可选配置，与 `model` 同级。
+
+```yaml
+request_policy:
+  max_concurrent: 2
+  requests_per_minute: 0
+  max_retries: 5
+  retry_initial_seconds: 2
+  retry_max_seconds: 60
+  prioritize_main_agent: true
+  retry_enabled: true
+```
+
+每分钟请求上限为 0 时不额外限制频率。服务端要求更长等待时遵循 `Retry-After`。已输出部分内容的请求不会自动重放。桌面版出现问题时，可从「设置 → 诊断中心」导出运行摘要和错误类别。
 
 ### MCP Servers
 

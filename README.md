@@ -1,14 +1,26 @@
 # ArchCode
 
-ArchCode 是一个用 Python 实现的 AI 编程助手。你可以在终端或浏览器里打开本地项目，让 Agent 阅读代码、规划修改、执行工具，再逐文件检查改动。
+[English](README.en.md) · [Windows 桌面版](#windows-桌面版) · [源码运行](#源码运行) · [架构](#架构) · [配置手册](REFERENCE.md#配置)
 
-[快速开始](#快速开始) · [Web 工作台](#web-工作台) · [终端快捷键](REFERENCE.md#终端交互) · [架构](REFERENCE.md#架构) · [配置参考](REFERENCE.md#配置)
+ArchCode 是一个用 Python 实现的 AI 编程助手。你可以在 Windows 桌面、浏览器或终端打开本地项目，安排多个 Agent 并行阅读代码，再对照工具记录和 Git 差异审查结果。
 
 ![ArchCode 工作台，中间展示任务筛选逻辑的审查建议，右侧显示计划、子智能体和引用文件](assets/screenshots/workspace.png)
 
 *两张截图均来自本地运行的 Web 界面。TaskFlow 是示例仓库，模型回复和子任务活动使用模拟数据。*
 
-## 快速开始
+## Windows 桌面版
+
+前往 [GitHub Releases](https://github.com/Ghost652-star/ArchCode/releases) 查找 Windows x64 安装包。若尚无公开版本，可按下方步骤从源码运行或[自行构建](#构建与发布)。
+
+1. 运行 `ArchCode-<版本>-windows-x64-setup.exe`，分别选择程序目录和用户数据目录。需要 Windows WebView2 运行环境。
+2. 打开工作区。没有 API Key 也能浏览文件、查看 Git 和创建空白会话。
+3. 在「设置 → 模型」中选择用户作用域，填写服务地址、模型名和密钥。点击「测试连接」会向该服务发送一次简短请求。
+
+在「设置 → 存储与数据」可查看各项目占用、迁移数据或更改缓存与日志位置。迁移前请等待任务结束，选择空目录，并在重启后确认数据完整再处理旧副本。
+
+在「关于与更新」中可以检查 GitHub 正式版、下载安装包并确认覆盖安装。**当前安装包未签名**，SHA256 仅用于校验完整性。请核对下载来源，更新前退出运行中的任务。
+
+## 源码运行
 
 需要 Python 3.11 或更高版本和 [uv](https://docs.astral.sh/uv/)。使用 Web 界面还需要 Node.js 和 npm。
 
@@ -61,6 +73,15 @@ uv run archcode -w "../my-project" -p "请找出项目入口和测试命令，�
 
 > 首次使用建议选择熟悉的项目，保留默认权限确认。会话等数据会写入目标项目的 `.archcode/`，提交前请检查忽略规则，避免提交本地配置、密钥和会话记录。
 
+<details>
+<summary>查看终端界面</summary>
+
+![Textual 终端欢迎页，使用临时 TaskFlow 项目和示例模型](assets/screenshots/terminal.svg)
+
+[终端快捷键与命令](REFERENCE.md#终端交互)
+
+</details>
+
 ## Web 工作台
 
 | 想做什么 | 操作 |
@@ -77,6 +98,26 @@ uv run archcode -w "../my-project" -p "请找出项目入口和测试命令，�
 
 ![Git 只读审查展开 tasks.py，红绿两行显示筛选逻辑的变化](assets/screenshots/git-review.png)
 
+## 架构
+
+```mermaid
+flowchart TD
+    Desktop["Windows · Tauri 2"] --> UI["React 工作台"]
+    Browser["浏览器"] --> UI
+    UI <-->|HTTP / SSE| API["FastAPI · 工作区与会话"]
+    API --> Runtime["Python Agent 运行时"]
+    TUI["Textual / 单次提问"] --> Runtime
+    Runtime --> Context["会话记忆与上下文压缩"]
+    Runtime --> Tasks["子 Agent 与后台任务"]
+    Runtime --> Tools["权限检查与 Hooks"]
+    Tools --> Builtin["文件、命令与 MCP 工具"]
+    Runtime --> Scheduler["模型请求调度"]
+    Tasks --> Scheduler
+    Scheduler --> Models["OpenAI / Anthropic / 兼容接口"]
+```
+
+同一进程中，使用相同服务地址和凭据的模型请求共享调度。默认最多并发 2 个请求。遇到临时限流，尚未输出内容的请求可等待后重试。并发数和重试次数可在模型的高级请求设置中调整。
+
 ## 开发与扩展
 
 终端和 Web 共用 [Agent 主循环](archcode/agent.py) 和 [运行时装配](archcode/runtime.py)。Web 后端使用 FastAPI，通过 SSE 将回复、工具调用和权限请求传给 React 前端。
@@ -86,3 +127,15 @@ uv run archcode -w "../my-project" -p "请找出项目入口和测试命令，�
 - [工作目录与沙箱](REFERENCE.md#工作目录与沙箱) 列出会话、计划和记忆的存放位置。
 
 前端开发时，在两个终端分别运行 `uv run archcode --web -w "../my-project"` 和 `npm --prefix web run dev`。打开 [Vite 开发页面](http://localhost:5173)，API 请求会代理到后端的 8000 端口。
+
+## 构建与发布
+
+在 Windows x64 准备 Python、uv、Node.js、Rust MSVC、Visual Studio C++ 构建工具、Windows SDK 和 NSIS。使用 PowerShell 7 在仓库根目录运行以下命令，按实际位置调整 NSIS 路径。
+
+```powershell
+./desktop/build.ps1 -Compiler "C:\Program Files (x86)\NSIS\makensis.exe"
+```
+
+[构建脚本](desktop/build.ps1) 会同步项目虚拟环境、编译前端与桌面程序、打包 Python 后端并运行[独立后端测试](desktop/smoke.py)。安装程序、`SHA256SUMS.txt` 和 `build-info.json` 输出到 `desktop/out/`。
+
+[Windows 构建工作流](.github/workflows/windows.yml) 支持手动构建。推送与版本匹配的 `v*` 标签还会尝试创建 Release 草稿，发布前由维护者检查确认。
