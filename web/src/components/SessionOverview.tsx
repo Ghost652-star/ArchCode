@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ArrowLeft, Ban, Bot, CheckCircle2, ChevronRight, Circle, CircleAlert, Clock3, Compass,
-  FileDiff, FileText, GitBranch, Layers, ListChecks, LoaderCircle, Pin, PinOff, RefreshCw, X } from 'lucide-react'
+  FileDiff, FileText, Files as FilesIcon, GitBranch, Layers, ListChecks, ListTree, LoaderCircle, Pin, PinOff, RefreshCw, X } from 'lucide-react'
 import { jsonFetch } from '../api'
 import { fmtInt, fmtPercent, fmtTokens } from '../format'
 import { gitStatus, type GitStatus } from '../gitApi'
@@ -24,6 +24,7 @@ interface Props {
   canPin: boolean
   onPin: () => void
   onClose: () => void
+  onBrowseFiles: () => void
   onFile: (path: string) => void
   onGit: () => void
   onChanges: () => void
@@ -288,7 +289,7 @@ export default function SessionOverview(props: Props) {
   const [revision, setRevision] = useState(0)
   const [backwards, setBackwards] = useState(false)
   const content = useRef<HTMLDivElement>(null)
-  const { tasks, compressions, running, refresh, error } = activity
+  const { tasks, compressions, refresh, error } = activity
   const task = tasks.find(t => t.id === selected)
   const files = useMemo(() => fileGroups(activity.files, items, workspace),
     [activity.files, items, items.length, workspace, refreshVersion])
@@ -312,12 +313,9 @@ export default function SessionOverview(props: Props) {
   }
   const back = () => navigate(page === 'detail' ? 'agents' : page === 'compressions' ? 'context' : 'summary', true)
   const history = () => navigate('compressions')
-  const completed = tasks.filter(t => t.status === 'completed').length
-  const failures = tasks.filter(t => ['failed','interrupted'].includes(t.status)).length
   const finished = compressions.filter(c => c.status === 'completed').length
-  const statuses = [running && running + ' 运行中', failures && failures + ' 异常', completed && completed + ' 已完成',
-    tasks.some(t => t.status === 'cancelled') && '有取消'].filter(Boolean).join(' · ')
   const agents = () => navigate('agents')
+  const selectTask = (task: Task) => { setSelected(task.id); navigate('detail') }
 
   return <div className={s.root} onKeyDown={e => {
     if (e.key === 'Escape' && page !== 'summary') {
@@ -335,19 +333,30 @@ export default function SessionOverview(props: Props) {
       </button>}
       <button title="关闭概览" aria-label="关闭概览" onClick={onClose}><X size={16}/></button>
     </header>
+    {page === 'summary' && <nav className={s.tabs} aria-label="右侧面板">
+      <span aria-current="page"><ListTree size={15}/>概览</span>
+      <button onClick={props.onBrowseFiles}><FilesIcon size={15}/>文件</button>
+      <button onClick={props.onGit}><GitBranch size={15}/>Git</button>
+    </nav>}
     <div ref={content} className={s.content} key={page} tabIndex={-1} data-back={backwards}>
       {error && <p role="alert">活动记录加载失败，请点击刷新。</p>}
       {page === 'summary' && <>
-        <Changes git={git} props={props}/>
         {todos.length > 0 && <Plan todos={todos} more={() => navigate('plan')}/>}
         {tasks.length > 0 && <section>
           <Heading hint={tasks.length} action={agents}>子智能体</Heading>
-          <button className={s.line} onClick={agents}>
-            <span className={s.stack}>{[...tasks].sort((a,b) => Number(isActive(b)) - Number(isActive(a))).slice(0,5)
-              .map(t => <Avatar task={t} key={t.id}/>)}</span>
-            <span className={s.grow}>{statuses}</span>
-          </button>
+          {[...tasks].sort((a, b) => Number(isActive(b)) - Number(isActive(a))).slice(0, 3).map(task =>
+            <button className={s.line} key={task.id} onClick={() => selectTask(task)}>
+              <Avatar task={task}/>
+              <span className={s.grow}>
+                <b className={s.cut}>{task.name}</b>
+                <small className={s.cut}>{task.activity || task.task || task.role}</small>
+              </span>
+              <small className={s.taskState} data-status={task.status}>{labels[task.status] ?? task.status}</small>
+              <ChevronRight size={13}/>
+            </button>)}
+          {tasks.length > 3 && <button className={s.line} onClick={agents}>查看全部 <ChevronRight size={14}/></button>}
         </section>}
+        <Changes git={git} props={props}/>
         <section>
           <Heading action={() => navigate('context')}>上下文</Heading>
           {context?.window > 0 ? <button className={s.line} onClick={() => navigate('context')}>
@@ -366,7 +375,7 @@ export default function SessionOverview(props: Props) {
           {files.length > 5 && <button className={s.line} onClick={() => navigate('files')}>查看全部记录 <ChevronRight size={14}/></button>}
         </section>}
       </>}
-      {page === 'agents' && <TaskList tasks={tasks} select={t => {setSelected(t.id); navigate('detail')}}/>}
+      {page === 'agents' && <TaskList tasks={tasks} select={selectTask}/>}
       {page === 'detail' && (task
         ? <TaskDetail task={task} sessionId={sessionId} refresh={refresh} revision={revision}/>
         : <p>找不到当前任务记录。</p>)}

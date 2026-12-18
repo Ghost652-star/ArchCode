@@ -6,9 +6,9 @@
 
 ArchCode 是一个用 Python 实现的 AI 编程助手。你可以在 Windows 桌面、浏览器或终端打开本地项目，安排多个 Agent 并行阅读代码，再对照工具记录和 Git 差异审查结果。
 
-![ArchCode 工作台，中间展示任务筛选逻辑的审查建议，右侧显示计划、子智能体和引用文件](assets/screenshots/workspace.png)
+![ArchCode 工作台展示工作区会话、工具执行结果、子智能体和引用文件](assets/screenshots/workspace.png)
 
-*两张截图均来自本地运行的 Web 界面。TaskFlow 是示例仓库，模型回复和子任务活动使用模拟数据。*
+*工作台截图来自当前源码的 Web 界面，使用示例仓库、会话与子任务记录。Windows 安装包的界面以对应发行版本为准。*
 
 ## Windows 桌面版
 
@@ -86,6 +86,8 @@ uv run archcode -w "../my-project" -p "请找出项目入口和测试命令，�
 
 ## Web 工作台
 
+左侧按工作区整理会话，中间展示对话和工具执行，右侧可切换会话概览、文件与 Git 审查。重复的同类工具操作合并显示，执行失败时展开错误详情。窄窗口下，右侧面板可从工具栏打开为抽屉。
+
 | 想做什么 | 操作 |
 | --- | --- |
 | 找回之前的任务 | 按 `Ctrl+K` 搜索命令、已打开工作区的会话或当前项目文件名 |
@@ -96,9 +98,18 @@ uv run archcode -w "../my-project" -p "请找出项目入口和测试命令，�
 
 ### 逐文件审查改动
 
-按 `Ctrl+K` 搜索 `Git`，打开只读审查。右侧按未暂存、已暂存和未跟踪分组，展开文件即可对照对话中的建议检查差异。
+在右侧面板选择「Git」，也可以按 `Ctrl+K` 搜索 `Git`。只读审查按未暂存、已暂存和未跟踪分组，展开文件即可查看差异。「会话差异」显示本次会话里写入或编辑工具返回的差异。
 
-![Git 只读审查展开 tasks.py，红绿两行显示筛选逻辑的变化](assets/screenshots/git-review.png)
+![Git 只读审查按未暂存、已暂存和未跟踪分组，并展开会话恢复代码的差异](assets/screenshots/git-review.png)
+
+<details>
+<summary>查看深色外观设置</summary>
+
+在「设置 → 外观」可预览主题，并调整强调色、字号、界面密度和动效。
+
+![深色外观设置，展示主题预览、强调色、字号和界面密度](assets/screenshots/appearance.png)
+
+</details>
 
 ## 架构
 

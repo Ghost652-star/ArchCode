@@ -21,3 +21,7 @@
 }
 
 .chip circle { transition: stroke-dashoffset 300ms var(--ac-ease-out), stroke 160ms; }
+@container (width < 430px) {
+  .chip { padding: 4px; }
+  .chip span { display: none; }
+}

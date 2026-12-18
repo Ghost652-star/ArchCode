@@ -1,4 +1,4 @@
-import { Plus, ShieldCheck, ChevronDown, ArrowUp, ListPlus } from 'lucide-react'
+import { Plus, ShieldCheck, ChevronDown, ArrowUp, ListPlus, ChartNoAxesColumn } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import { fmtInt, fmtPercent, fmtTokens } from '../format'
@@ -337,9 +337,10 @@ export default function Composer({
               onClick={() => setPopup(modeOpen ? null : 'mode')}
               disabled={disabled || !sessionId}
               title="权限模式"
+              aria-label={`权限模式：${labels[permissionMode] ?? permissionMode}`}
             >
               <ShieldCheck size={15} />
-              {labels[permissionMode] ?? permissionMode}
+              <span>{labels[permissionMode] ?? permissionMode}</span>
               <ChevronDown size={13} />
             </button>
             {modeOpen && (
@@ -379,8 +380,10 @@ export default function Composer({
                 aria-expanded={usageOpen}
                 onClick={() => setPopup(usageOpen ? null : 'usage')}
                 title="会话累计用量"
+                aria-label={`会话累计用量 ${fmtTokens(usage.total_tokens)} tokens`}
               >
-                {fmtTokens(usage.total_tokens)} tok
+                <ChartNoAxesColumn size={15} aria-hidden />
+                <span>{fmtTokens(usage.total_tokens)} tok</span>
               </button>
             )}
             {usageOpen && usage && (

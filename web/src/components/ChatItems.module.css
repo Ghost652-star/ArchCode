@@ -5,7 +5,7 @@
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  padding: 4px 0;
+  padding: 3px 0 14px;
 }
 
 .userLine {
@@ -46,16 +46,26 @@
 .assistant {
   position: relative;
 }
+.assistantLabel {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 3px 0 8px;
+  font-size: 13px;
+  font-weight: 650;
+}
 
 .assistantCopy {
   margin: 6px 0 0 -6px;
+  opacity: 0;
 }
+.assistant:hover .assistantCopy, .assistant:focus-within .assistantCopy { opacity: 1; }
+@media (hover: none) { .assistantCopy { opacity: 1; } }
 
 .bubble {
-  max-width: min(var(--ac-bubble-max), 82%);
+  max-width: 82%;
   background: var(--ac-bg-bubble);
-  border: 0.5px solid var(--ac-border-l1);
-  border-radius: 16px 16px 4px 16px;
+  border-radius: 20px 20px 6px 20px;
   padding: 10px 16px;
   font-size: var(--ac-font-size);
   line-height: var(--ac-line-height);
@@ -135,8 +145,8 @@
 }
 
 .turnBody {
-  margin-left: 10px;
-  padding-left: 14px;
+  margin: 6px 0 10px 4px;
+  padding-left: 9px;
   border-left: 1px solid var(--ac-border-l2);
   min-width: 0;
 }
@@ -162,6 +172,7 @@
 
 .markdown {
   min-width: 0;
+  line-height: max(1.62em, var(--ac-line-height));
   overflow-wrap: anywhere;
 }
 
@@ -405,9 +416,9 @@
   align-items: center;
   gap: 8px;
   width: 100%;
-  height: var(--ac-row-md);
+  min-height: 28px;
   min-width: 0;
-  padding: 0 6px;
+  padding: 2px 7px;
   border: none;
   border-radius: var(--ac-radius-sm);
   background: none;
@@ -453,9 +464,15 @@ button.toolArgs:hover {
 }
 
 .toolName {
-  flex: none;
-  font-size: var(--ac-font-size-secondary);
-  font-weight: 400;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 42%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ac-label-primary);
+  font-size: 13px;
+  font-weight: 600;
 }
 
 .toolDiffStat {
@@ -509,7 +526,7 @@ button.toolArgs:hover {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: var(--ac-font-size-secondary);
+  font-size: 13px;
 }
 
 .toolElapsed {
@@ -518,8 +535,20 @@ button.toolArgs:hover {
   font-variant-numeric: tabular-nums;
 }
 
+.toolStatus {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--ac-label-secondary);
+  white-space: nowrap;
+}
+.toolStatus[data-state='running'] { color: var(--ac-brand-ink); }
+.toolStatus[data-state='completed'] { color: var(--ac-state-success); }
 .toolErrorDot {
   flex: none;
+  white-space: nowrap;
   color: var(--ac-state-error);
   font-size: var(--ac-font-size-caption);
 }
@@ -748,13 +777,12 @@ button.toolArgs:hover {
 }
 .toolRow[data-error] { background: color-mix(in srgb, var(--ac-state-error) 8%, transparent); }
 .toolRoot[data-active] { animation: message-in 160ms var(--ac-ease-out); }
-.toolName {
-  max-width: 36%;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .readRange { font-family: var(--ac-font-code); font-size: var(--ac-font-size-caption); }
 .duration { font-variant-numeric: tabular-nums; }
-.done { flex: none; color: var(--ac-state-success); transition: color 160ms; }
+@container (width < 480px) {
+  .toolRow { gap: 5px; }
+  .toolElapsed { display: none; }
+  .toolName { max-width: 36%; }
+  .turnBody { padding-left: 6px; }
+}
 .batch { margin-left: 12px; padding-left: 8px; border-left: 1px solid var(--ac-border-l2); }

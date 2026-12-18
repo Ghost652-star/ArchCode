@@ -21,6 +21,7 @@ interface Props {
   collapsed: boolean
   onToggleCollapse: () => void
   onNewSession: () => void
+  onSearchCommands: () => void
   /** 打开会话:跨项目时先切换工作区再恢复(App 内编排)。 */
   onOpenSession: (ws: string, id: string) => void | Promise<void>
   onOpenSettings: () => void
@@ -108,6 +109,7 @@ export default function Sidebar({
   collapsed,
   onToggleCollapse,
   onNewSession,
+  onSearchCommands,
   onOpenSession,
   onOpenSettings,
   onAddWorkspace,
@@ -212,6 +214,9 @@ export default function Sidebar({
         <button className={styles.iconBtn} onClick={onNewSession} title="新对话">
           <SquarePen size={18} />
         </button>
+        <button className={styles.iconBtn} onClick={onSearchCommands} title="搜索命令、会话和文件">
+          <Search size={18} />
+        </button>
         <span className={styles.railSpring} />
         <button className={styles.iconBtn} onClick={onOpenSettings} title="设置">
           <Settings size={18} />
@@ -224,7 +229,7 @@ export default function Sidebar({
     <div className={styles.root}>
       <div className={styles.header}>
         <span className={styles.brand}>
-          <img src="/archcode.png" width="25" height="25" alt="" />
+          <img src="/archcode.png" width="23" height="23" alt="" />
           ArchCode
         </span>
         <button className={styles.iconBtn} onClick={onToggleCollapse} title="折叠侧栏">
@@ -233,22 +238,23 @@ export default function Sidebar({
       </div>
       <div className={styles.shortcuts}>
         <button className={styles.newBtn} onClick={onNewSession}>
-          <SquarePen size={16} /> 新对话
+          <SquarePen size={16} /> 新建对话
         </button>
         <button
-          className={styles.iconBtn}
+          className={styles.searchBtn}
           title="搜索会话"
           aria-expanded={searchOpen}
           data-on={searchOpen || undefined}
           onClick={() => { setSearchOpen(!searchOpen); setQuery('') }}
         >
-          <Search size={17} />
+          <Search size={16} /> 搜索会话
         </button>
       </div>
 
       {searchOpen && (
         <input
           className={styles.search}
+          aria-label="搜索会话"
           placeholder="搜索会话(标题 / ID / 内容)"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -393,12 +399,14 @@ export default function Sidebar({
                               className={styles.sessionMain}
                               onClick={() => onOpenSession(ws, s.id)}
                               title={s.title || s.id}
+                              aria-current={openSessionId === s.id ? 'page' : undefined}
                             >
-                              <span
+                              {(running || state) && <span
                                 className={styles.sessionDot}
                                 data-running={running && !state || undefined}
                                 data-state={state}
-                              />
+                                aria-hidden
+                              />}
                               {pinnedSession && <Pin size={12} />}
                               <span className={styles.sessionTitle}>
                                 {s.title || s.id.slice(0, 18)}

@@ -15,21 +15,21 @@
   align-items: center;
   justify-content: center;
   background: var(--ac-overlay);
-  backdrop-filter: blur(6px);
+  backdrop-filter: blur(2px);
   animation: ac-fade-in 160ms var(--ac-ease-out);
 }
 
 .panel {
   display: flex;
   flex-direction: column;
-  width: min(940px, calc(100vw - 48px));
-  height: min(714px, calc(100dvh - 48px));
+  width: min(1000px, calc(100vw - 40px));
+  height: min(746px, calc(100dvh - 40px));
   border: 0.5px solid var(--ac-border-l2);
   border-radius: var(--ac-radius-3xl);
   background: var(--ac-bg-layer-1);
   box-shadow: var(--ac-shadow-3);
   overflow: hidden;
-  animation: ac-panel-in var(--ac-dur-slow) var(--ac-ease-out);
+  animation: ac-panel-in 160ms var(--ac-ease-out);
 }
 
 @keyframes ac-fade-in {
@@ -45,7 +45,7 @@
 @keyframes ac-panel-in {
   from {
     opacity: 0;
-    transform: translateY(8px) scale(0.985);
+    transform: translateY(4px);
   }
 
   to {
@@ -59,7 +59,7 @@
   align-items: center;
   gap: 12px;
   flex: none;
-  height: 58px;
+  height: 54px;
   padding: 0 18px;
   border-bottom: 0.5px solid var(--ac-border-l1);
 }
@@ -119,8 +119,8 @@
   flex-direction: column;
   gap: 2px;
   flex: none;
-  width: 190px;
-  background: var(--ac-bg-sidebar);
+  width: 202px;
+  background: var(--ac-bg-panel);
   overflow-y: auto;
   padding: 12px 10px;
   border-right: 0.5px solid var(--ac-border-l1);
@@ -129,7 +129,7 @@
 .navItem {
   display: flex;
   align-items: center;
-  min-height: var(--ac-row-md);
+  min-height: var(--ac-row-lg);
   gap: 10px;
   padding: 0 10px;
   border-radius: var(--ac-radius-md);
@@ -148,7 +148,7 @@
 .navActive {
   background: var(--ac-brand-soft);
   color: var(--ac-brand-ink);
-  font-weight: 500;
+  font-weight: 650;
 }
 
 .content {
@@ -629,7 +629,7 @@
 }
 .group:first-child { padding-top: 4px; }
 .heading { margin-bottom: 16px; font-size: var(--ac-font-size-secondary); color: var(--ac-label-tertiary); }
-.heading h2 { margin: 0 0 5px; font-size: 21px; font-weight: 600; color: var(--ac-label-primary); }
+.heading h2 { margin: 0 0 5px; font-size: 23px; font-weight: 650; letter-spacing: -.03em; color: var(--ac-label-primary); }
 .closeBtn, .swatches button { display: grid; place-items: center; }
 .content :is(input, textarea, select) { min-width: 0; max-width: 100%; }
 .content textarea { font-family: var(--ac-font-code); line-height: 1.6; }
@@ -686,7 +686,7 @@
   position: relative;
   overflow: hidden;
   background: var(--canvas);
-  height: 88px;
+  height: 70px;
   border-radius: 7px;
   box-shadow: inset 0 0 0 1px #80808022;
 }

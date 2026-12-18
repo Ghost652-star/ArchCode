@@ -10,8 +10,8 @@ function savedWidth(key: string, fallback: number) {
 
 export function useResizablePanels(workspace: string) {
   const [width, setWidth] = useState(window.innerWidth)
-  const [sidebar, setSidebar] = useState(() => savedWidth('ac-sidebar-w', 280))
-  const [files, setFiles] = useState(() => savedWidth('ac-files-w', Math.max(1200, width) * 0.34))
+  const [sidebar, setSidebar] = useState(() => savedWidth('ac-sidebar-w', 264))
+  const [files, setFiles] = useState(() => savedWidth('ac-files-w', 340))
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem('ac-sidebar-collapsed') === '1')
   const [pinned, setPinned] = useState(() => localStorage.getItem('ac-overview-pin') === '1')
   const [overviewWidth, setOverviewWidth] = useState(() => savedWidth('ac-overview-w', 340))
@@ -23,7 +23,7 @@ export function useResizablePanels(workspace: string) {
   const [dragging, setDragging] = useState(false)
   const [animating, setAnimating] = useState(false)
   const dragBase = useRef(0)
-  const mobile = width < 600
+  const mobile = width < 700
   const compact = width < 900
   const overlay = width < 1200
   const sidebarDrawer = compact && drawer === 'sidebar'

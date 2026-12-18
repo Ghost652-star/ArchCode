@@ -6,9 +6,9 @@
 
 ArchCode is a Python coding assistant for local projects. Run it in a terminal, a browser, or a Windows desktop window. Delegate tasks to multiple agents, inspect tool activity, and review changes in a read-only Git panel.
 
-![Workspace with parallel tasks and file references](assets/screenshots/workspace.png)
+![ArchCode workspace with session navigation, tool results, sub-agents, and file references](assets/screenshots/workspace.png)
 
-The screenshot uses a temporary repository and simulated model responses.
+The screenshot shows the Web UI built from the current source using an example repository, sessions, and task records. The Windows installer shows the UI for its corresponding release.
 
 ## Windows desktop
 
@@ -39,6 +39,14 @@ uv run archcode --web -w "../my-project"
 ```
 
 Open [localhost:8000](http://localhost:8000) for the web UI. Press Ctrl+K to search commands, sessions, and files. Use @ to reference files or / to list commands.
+
+## Web workspace
+
+The sidebar groups sessions by workspace. The conversation groups consecutive tool calls of the same kind and expands failures so you can read the error. Use the right panel to switch between the session overview, project files, and Git review. On narrow screens, the panel opens as a drawer.
+
+Git review groups unstaged, staged, and untracked files. Open a file to inspect its diff. Session Changes shows diffs reported by file editing tools in the current conversation. [View the Git review screenshot](assets/screenshots/git-review.png).
+
+Under Settings → Appearance, preview themes and adjust the accent color, text size, UI density, and motion. [View the appearance screenshot](assets/screenshots/appearance.png).
 
 Project sessions and local settings live in each workspace’s `.archcode/` by default. Review ignore rules before committing. The desktop app keeps user settings in the directory chosen during installation.
 

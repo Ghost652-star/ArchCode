@@ -18,7 +18,13 @@
   min-width: 0;
   gap: 9px;
 }
-.root header { padding: 10px 11px 10px 16px; border-bottom: 1px solid var(--ac-border-l1); gap: 3px; }
+.root header {
+  flex: none;
+  height: var(--ac-header-height);
+  padding: 0 10px 0 16px;
+  border-bottom: 1px solid var(--ac-border-l1);
+  gap: 3px;
+}
 .root header b { flex: 1; font-size: 15px; }
 .root header button {
   display: grid;
@@ -31,10 +37,24 @@
 .root header button[aria-pressed=true] { color: var(--ac-brand-ink); background: var(--ac-brand-soft); }
 .root button { transition: background 140ms, color 140ms; }
 .root button:hover { background: var(--ac-bg-hover); color: var(--ac-label-primary); }
+.tabs { display: flex; flex: none; flex-wrap: wrap; gap: 4px; padding: 8px 12px 3px; }
+.tabs > * {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: var(--ac-control-sm);
+  padding: 0 9px;
+  border-radius: var(--ac-radius-md);
+  font-size: var(--ac-font-size-caption);
+  color: var(--ac-label-secondary);
+}
+.tabs [aria-current] { color: var(--ac-brand-ink); background: var(--ac-brand-soft); }
 .content {
   --slide: 10px;
   overflow: auto;
-  padding: 0 17px 5px;
+  flex: 1;
+  min-height: 0;
+  padding: 2px 17px 16px;
   overscroll-behavior: contain;
   scrollbar-width: thin;
   animation: reveal 180ms var(--ac-ease-out);
@@ -43,7 +63,7 @@
 .content[data-back=true] { --slide: -10px; animation-duration: 160ms; }
 @keyframes reveal { from { opacity: 0; transform: translateX(var(--slide)); } }
 .content section { padding: 11px 0; }
-.content section + section { border-top: 1px solid var(--ac-border-l2); }
+.content section + section { border-top: 1px solid var(--ac-border-l1); }
 .root p { color: var(--ac-label-secondary); white-space: pre-wrap; margin: 9px 0; }
 .root p[role=alert], .delta { color: var(--ac-state-error); }
 .root small, .clamp { display: block; font-size: var(--ac-font-size-caption); color: var(--ac-label-tertiary); }
@@ -74,9 +94,13 @@
   flex: none;
   animation: reveal 180ms var(--ac-ease-out);
 }
-.stack { display: inline-flex; padding-right: 4px; }
-.stack .avatar { box-shadow: 0 0 0 2px var(--ac-bg-layer-1); }
-.stack .avatar + .avatar { margin-left: -4px; }
+.taskState { white-space: nowrap; }
+.root .taskState[data-status=completed] { color: var(--ac-state-success); }
+.root .taskState[data-status=running] { color: var(--ac-brand-ink); }
+.root .taskState[data-status=failed] { color: var(--ac-state-error); }
+.root .taskState:is([data-status=queued], [data-status=waiting], [data-status=rate_limited], [data-status=retrying]) {
+  color: var(--ac-state-warn);
+}
 .avatar .status { position: absolute; bottom: -2px; right: -3px; width: 13px; height: 13px; padding: 1px; border-radius: 50%; background: var(--ac-bg-layer-1); }
 .status { color: var(--ac-label-caption); transition: color 160ms; }
 .status[data-status=running] { animation: spin 1200ms linear infinite; color: var(--ac-brand-ink); }

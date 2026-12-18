@@ -2,18 +2,18 @@
   position: relative; /* 锚定 absolute 弹出菜单(缺失时菜单跑到视口外) */
   display: flex;
   flex-direction: column;
-  padding: 15px 14px 12px;
+  padding: 11px 11px 9px;
   border: 0.5px solid var(--ac-border-l2);
   border-radius: var(--ac-radius-3xl);
   background: var(--ac-bg-layer-1);
-  box-shadow: var(--ac-shadow-1), 0 8px 32px rgb(0 0 0 / 6%);
+  box-shadow: var(--ac-shadow-1);
   transition: border-color var(--ac-dur-fast) var(--ac-ease-out),
     box-shadow var(--ac-dur-fast) var(--ac-ease-out);
 }
 
 .root:focus-within {
   border-color: var(--ac-brand-soft-border);
-  box-shadow: var(--ac-shadow-2), 0 0 0 3px var(--ac-brand-soft);
+  box-shadow: 0 0 0 3px var(--ac-brand-soft);
 }
 
 .editor textarea {
@@ -21,8 +21,8 @@
   display: block;
   padding: 0 4px;
   outline: none;
-  min-height: 42px;
-  max-height: 28dvh;
+  min-height: 48px;
+  max-height: min(140px, 28dvh);
   resize: none;
   overflow-y: auto;
   font-size: var(--ac-font-size);
@@ -37,7 +37,7 @@
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  margin-top: 14px;
+  margin-top: 9px;
 }
 
 .tools {
@@ -173,6 +173,13 @@
   transition: background var(--ac-dur-fast) var(--ac-ease-out),
     color var(--ac-dur-fast) var(--ac-ease-out);
 }
+.modeChip span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.modeChip svg, .modelChip svg { flex: none; }
 
 .modeChip:hover:not(:disabled) {
   background: var(--ac-bg-hover);
@@ -295,7 +302,7 @@
   flex: none;
   width: var(--ac-control-lg);
   height: var(--ac-control-lg);
-  border-radius: var(--ac-radius-pill);
+  border-radius: var(--ac-radius-lg);
   background: var(--ac-brand-500);
   color: #fff;
   box-shadow: 0 2px 8px var(--ac-brand-soft-border);
@@ -320,13 +327,12 @@
 }
 
 .stopBtn {
-  background: var(--ac-state-error);
+  background: var(--ac-brand-500);
   color: #fff;
-  box-shadow: 0 2px 8px color-mix(in srgb, var(--ac-state-error) 35%, transparent);
 }
 
 .stopBtn:hover:not(:disabled) {
-  background: var(--ac-state-error);
+  background: var(--ac-brand-450);
   opacity: 0.88;
 }
 
@@ -341,6 +347,9 @@
 
 /* ── 用量 chip + 明细弹窗(会话累计:四桶 + 缓存命中率 + 轮次)── */
 .usageChip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: none;
   background: none;
   padding: 4px 8px;
@@ -352,6 +361,7 @@
   transition: background var(--ac-dur-fast) var(--ac-ease-out),
     color var(--ac-dur-fast) var(--ac-ease-out);
 }
+.usageChip svg { display: none; }
 
 .usageChip:hover {
   background: var(--ac-bg-hover);
@@ -409,6 +419,14 @@
   .root { padding: 12px 9px 9px; }
   .tools, .trailing { gap: 4px; }
   .modeChip, .modelChip { padding: 0 4px; gap: 3px; }
-  .editor textarea { font-size: 14px; }
   .modelChip { max-width: 29cqw; }
+}
+@container (width < 430px) {
+  .row { gap: 4px; }
+  .toolBtn, .primaryBtn { width: 29px; height: 29px; }
+  .modeChip { max-width: 27cqw; }
+  .modelChip { max-width: 24cqw; }
+  .modeChip, .modelChip, .usageChip { padding-inline: 4px; font-size: 12px; }
+  .usageChip svg { display: block; }
+  .usageChip span { display: none; }
 }

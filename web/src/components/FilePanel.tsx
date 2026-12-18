@@ -1,4 +1,4 @@
-import { ArrowLeft, Files, FileDiff, GitBranch, RefreshCw, X } from 'lucide-react'
+import { ListTree, Files, FileDiff, GitBranch, RefreshCw, X } from 'lucide-react'
 import type { Item } from '../types'
 import DiffBlock, { extractDiff } from './DiffBlock'
 import { lazy, Suspense, useCallback, useEffect, useState } from 'react'
@@ -70,8 +70,15 @@ export default function FilePanel({ onOverview, workDir, items = [], showBrowsin
 
   return (
     <div className={styles.root}>
-      <div className={styles.strip}>
-        {onOverview && <button className={styles.iconBtn} title="返回会话概览" onClick={onOverview}><ArrowLeft size={16}/></button>}
+      <header className={styles.header}>
+        <strong>{view === 'git' ? 'Git 审查' : view === 'changes' ? '会话差异' : '项目文件'}</strong>
+        {view !== 'changes' && (
+          <button className={styles.iconBtn} onClick={refresh} title="刷新"><RefreshCw size={15} /></button>
+        )}
+        {onClose && <button className={styles.iconBtn} onClick={onClose} aria-label="关闭文件面板"><X size={16} /></button>}
+      </header>
+      <nav className={styles.strip} aria-label="右侧面板">
+        {onOverview && <button className={styles.chip} onClick={onOverview}><ListTree size={15}/>概览</button>}
         <button
           className={styles.chip}
           aria-pressed={view === 'files' && !active}
@@ -80,18 +87,13 @@ export default function FilePanel({ onOverview, workDir, items = [], showBrowsin
         >
           <Files size={15} />文件
         </button>
-        <button className={styles.chip} aria-pressed={view === 'changes'} onClick={() => setView('changes')}>
-          <FileDiff size={15} />变更
-        </button>
         <button className={styles.chip} aria-pressed={view === 'git'} onClick={() => setView('git')}>
           <GitBranch size={15} />Git
         </button>
-        <span className={styles.stripSpring} />
-        {view !== 'changes' && (
-          <button className={styles.iconBtn} onClick={refresh} title="刷新"><RefreshCw size={15} /></button>
-        )}
-        {onClose && <button className={styles.iconBtn} onClick={onClose} aria-label="关闭文件面板"><X size={16} /></button>}
-      </div>
+        <button className={styles.chip} aria-pressed={view === 'changes'} onClick={() => setView('changes')}>
+          <FileDiff size={15} />会话差异
+        </button>
+      </nav>
       {!!paths.length && (
         <div className={styles.tabs}>
           {paths.map((path) => (

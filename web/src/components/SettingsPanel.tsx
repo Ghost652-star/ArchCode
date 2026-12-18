@@ -79,6 +79,10 @@ export default function SettingsPanel({
     element.showModal()
     return () => element.close()
   }, [])
+  useEffect(() => {
+    dialog.current?.querySelector('nav [aria-current="page"]')
+      ?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' })
+  }, [section])
 
   const dirty = useRef(false)
   const [saving, setSaving] = useState(false)

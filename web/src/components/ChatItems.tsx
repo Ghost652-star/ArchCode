@@ -109,10 +109,17 @@ const BlockView = memo(function BlockView({ block, runStart, entering }: {
   const animate = useRef(entering)
   return (
     <div className={animate.current ? styles.enter : undefined}>
-      {block.kind === 'single' ? <ItemView item={block.item} /> : <TurnBlock group={block} runStart={runStart} />}
+      {block.kind === 'single' ? <>
+        {block.item.kind === 'assistant' && <AssistantLabel />}
+        <ItemView item={block.item} />
+      </> : <TurnBlock group={block} runStart={runStart} />}
     </div>
   )
 }, (a, b) => a.runStart === b.runStart && sameBlock(a.block, b.block))
+
+function AssistantLabel() {
+  return <div className={styles.assistantLabel}><img src="/archcode.png" width="20" height="20" alt="" />ArchCode</div>
+}
 
 function LiveDuration({ start }: { start: number }) {
   const [now, setNow] = useState(Date.now)
@@ -160,6 +167,7 @@ const StepRow = memo(function StepRow({ row, pin }: { row: Item[]; pin: (toolId:
           item.kind === 'tool' && (item.toolName === 'ReadFile'
             ? filePathParts(String(item.args.file_path ?? '')).base : item.args.pattern)
         ).filter(Boolean).join('、')}</span>
+        <span className={styles.toolStatus} data-state="completed"><Check size={13} aria-hidden />完成</span>
         <ChevronDown size={12} className={styles.toolChevron} data-open={open || undefined} />
       </button>
       {open && <div className={styles.batch}>
@@ -210,6 +218,7 @@ function TurnBlock({
   if (toolCount > 0) headParts.push(`${toolCount} 次工具调用`)
   return (
     <div className={styles.turnRoot} data-running={group.running || undefined}>
+      <AssistantLabel />
       {group.body.length > 0 && (
         <button
           type="button"
@@ -616,7 +625,6 @@ function ToolCallRow({ item, pin }: {
         />
         <span className={styles.toolIcon}>{mcp ? <Plug size={15} /> : toolIcon(item.toolName)}</span>
         <span className={styles.toolName} title={item.toolName}>{verb}</span>
-        {item.running && <span className={styles.toolSpinner} />}
         {pathArg !== null ? (
           (() => {
             const { dir, base } = filePathParts(pathArg)
@@ -646,12 +654,13 @@ function ToolCallRow({ item, pin }: {
             {stat.removed > 0 && <span className={styles.statDel}>-{stat.removed}</span>}
           </span>
         )}
+        {item.isError ? <span className={styles.toolErrorDot}>失败</span> :
+          item.running ? <span className={styles.toolStatus} data-state="running"><span className={styles.toolSpinner} />运行中</span> :
+          (item.elapsed != null || item.output) &&
+          <span className={styles.toolStatus} data-state="completed"><Check size={13} aria-hidden />完成</span>}
         {item.elapsed !== undefined && item.elapsed > 0 && (
           <span className={styles.toolElapsed}>{item.elapsed.toFixed(1)}s</span>
         )}
-        {item.isError ? <span className={styles.toolErrorDot}>失败</span> :
-          !item.running && (item.elapsed != null || item.output) &&
-          <Check className={styles.done} aria-label="完成" size={13} />}
         <svg
           className={styles.toolChevron}
           width={11}

@@ -63,10 +63,10 @@
   --ac-bg-hover: rgba(22, 22, 20, 0.055);
   --ac-bg-active: rgba(22, 22, 20, 0.095);
   --ac-bg-skeleton: rgba(22, 22, 20, 0.045);
-  --ac-bg-bubble: var(--ac-brand-50);
+  --ac-bg-bubble: color-mix(in srgb, var(--ac-brand-ink) 10%, var(--ac-bg-base));
   --ac-bg-code: var(--ac-neutral-50);
   --ac-bg-menu: rgba(255, 255, 255, 0.94);
-  --ac-bg-sidebar: var(--ac-neutral-50);
+  --ac-bg-sidebar: #f2f4f8;
 
   --ac-label-primary: var(--ac-neutral-1000);
   --ac-label-secondary: var(--ac-neutral-700);
@@ -97,18 +97,18 @@
 }
 
 :root[data-theme='dark'] {
-  --ac-bg-base: #17191d;
+  --ac-bg-base: #171b22;
   --ac-bg-layer-1: #202329;
   --ac-bg-layer-2: #272b32;
   --ac-bg-layer-3: #303640;
-  --ac-bg-panel: #1b1e23;
+  --ac-bg-panel: #1c222c;
   --ac-bg-hover: rgba(255, 255, 255, 0.065);
   --ac-bg-active: rgba(255, 255, 255, 0.105);
   --ac-bg-skeleton: rgba(255, 255, 255, 0.07);
-  --ac-bg-bubble: #252e3b;
+  --ac-bg-bubble: color-mix(in srgb, var(--ac-brand-ink) 16%, var(--ac-bg-base));
   --ac-bg-code: #13161a;
   --ac-bg-menu: rgba(37, 41, 48, 0.96);
-  --ac-bg-sidebar: #121417;
+  --ac-bg-sidebar: #11151c;
 
   --ac-label-primary: #eceff5;
   --ac-label-secondary: #c1c8d3;
@@ -139,9 +139,8 @@
 
 /* ── 全局布局常量(§4 比例)── */
 :root {
-  --ac-content-width: clamp(720px, 65vw, 880px);
-  --ac-bubble-max: calc(var(--ac-content-width) * 0.702);
-  --ac-sidebar-width: 280px;
+  --ac-content-width: 800px;
+  --ac-sidebar-width: 264px;
 
   --ac-font-size: 16px;
   --ac-line-height: 25px;
@@ -172,6 +171,7 @@
   --ac-space-9: 32px;
 
   /* 控件与行的统一高度:密集界面里“同一类元素必须同高” */
+  --ac-header-height: 51px;
   --ac-control-sm: 28px;
   --ac-control-md: 32px;
   --ac-control-lg: 36px;

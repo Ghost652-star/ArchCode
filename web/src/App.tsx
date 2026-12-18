@@ -55,32 +55,17 @@ export default function App() {
   const overviewPanel = useRef<HTMLElement>(null)
   const overviewTrigger = useRef<HTMLButtonElement>(null)
   const focusBeforeOverview = useRef<HTMLElement | null>(null)
-  const closing = useRef<Animation | null>(null)
-  const [returnToOverview, setReturnToOverview] = useState(false)
   const [overviewKey, setOverviewKey] = useState(0)
   function showOverview(page = 'summary') {
-    closing.current?.cancel()
     if (!overviewVisible) focusBeforeOverview.current = document.activeElement as HTMLElement
-    setReturnToOverview(false)
     setOverviewKey(k => k + 1)
     openOverview(page)
   }
   function dismissOverview() {
     const back = focusBeforeOverview.current
-    const el = overviewPanel.current
-    const finish = () => {
-      if (!el || el.isConnected) {
-        closeOverview()
-        const target = back?.isConnected && back !== document.body ? back : overviewTrigger.current
-        target?.focus({ preventScroll: true })
-      }
-    }
-    if (!docked && el && document.documentElement.dataset.motion !== 'reduced' &&
-        !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      closing.current?.cancel()
-      closing.current = el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 120 })
-      closing.current.onfinish = finish
-    } else finish()
+    closeOverview()
+    const target = back?.isConnected && back !== document.body ? back : overviewTrigger.current
+    target?.focus({ preventScroll: true })
   }
   useEffect(() => {
     if (!overviewVisible) return
@@ -98,7 +83,6 @@ export default function App() {
     document.addEventListener('pointerdown', outside)
     document.addEventListener('keydown', escape)
     return () => {
-      closing.current?.cancel()
       document.removeEventListener('pointerdown', outside)
       document.removeEventListener('keydown', escape)
     }
@@ -223,6 +207,7 @@ export default function App() {
           collapsed={sidebarCollapsed}
           onToggleCollapse={toggleSidebarCollapsed}
           onNewSession={newSession}
+          onSearchCommands={() => showPalette()}
           onOpenSession={openWorkspaceSession}
           onOpenSettings={openSettings}
           onAddWorkspace={path => { closeDrawers(); void addWorkspace(path) }}
@@ -278,6 +263,7 @@ export default function App() {
             {isEmpty && <div className={styles.intro}>
               <img src="/archcode.png" width="46" height="46" alt="" />
               <h1>{openWs ? '想在这个项目里做什么？' : '打开项目，开始编程'}</h1>
+              <p>{openWs ? `当前工作区 · ${activeBaseName}` : '选择一个工作区，浏览文件或开始对话。'}</p>
             </div>}
             <TodoPanel onPlan={() => showOverview('plan')} todos={session?.todos ?? []} />
             {session?.retry && <div className={styles.retry}>
@@ -361,17 +347,16 @@ export default function App() {
                 sessionId={session.id} workspace={openWs} items={items} todos={session.todos}
                 refreshVersion={chat.files[openWs]} context={session.context} usage={session.usage}
                 activity={activity} pinned={docked} canPin={!overlay} onPin={pinOverview} onClose={dismissOverview}
-                onFile={path => { setReturnToOverview(true); openFile(path) }}
-                onGit={() => { setReturnToOverview(true); openGit() }}
-                onChanges={() => { setReturnToOverview(true); openGit(true) }} />
+                onBrowseFiles={toggleFiles} onFile={openFile}
+                onGit={() => openGit()} onChanges={() => openGit(true)} />
             </Suspense>
           </aside>
         </>
       )}
       {showFiles && (
         <div className={styles.filesCol}>
-          <FilePanel onOverview={returnToOverview ? () => showOverview() : undefined} gitRequest={gitRequest} items={items} key={openWs} workDir={openWs} request={fileRequest}
-            refreshVersion={chat.files[openWs]} onClose={filesDrawer ? closeDrawers : undefined} />
+          <FilePanel onOverview={() => showOverview()} gitRequest={gitRequest} items={items} key={openWs} workDir={openWs} request={fileRequest}
+            refreshVersion={chat.files[openWs]} onClose={filesDrawer ? closeDrawers : toggleFiles} />
         </div>
       )}
       {!sidebarCollapsed && !sidebarDrawer && (

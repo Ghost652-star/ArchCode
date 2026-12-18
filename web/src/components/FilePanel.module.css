@@ -9,14 +9,24 @@
   border-left: 0.5px solid var(--ac-border-l1);
 }
 
+.header {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  height: var(--ac-header-height);
+  padding: 0 10px 0 16px;
+  border-bottom: 1px solid var(--ac-border-l1);
+  font-size: 15px;
+}
+.header strong { flex: 1; font-weight: 600; }
 .strip {
   flex: none;
   display: flex;
   align-items: center;
-  gap: 2px;
-  height: 52px;
-  padding: 0 8px;
-  border-bottom: 0.5px solid var(--ac-border-l1);
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 8px 12px 3px;
 }
 
 .tabs {
@@ -49,8 +59,8 @@
 }
 
 .chip[aria-pressed='true'], .chip[data-active] {
-  background: var(--ac-bg-active);
-  color: var(--ac-label-primary);
+  background: var(--ac-brand-soft);
+  color: var(--ac-brand-ink);
 }
 
 .chipName {
@@ -76,10 +86,6 @@
 .chipClose:hover {
   background: var(--ac-border-l2);
   color: var(--ac-label-primary);
-}
-
-.stripSpring {
-  flex: 1;
 }
 
 .iconBtn {

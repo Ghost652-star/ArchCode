@@ -34,13 +34,13 @@
 .line {
   display: flex;
   min-width: max-content;
-  padding: 0 12px;
+  padding: 0 8px;
 }
 
 .sign {
   flex: none;
-  width: 5ch;
-  padding-right: 1ch;
+  width: 3.5ch;
+  padding-right: .5ch;
   text-align: right;
   user-select: none;
   color: var(--ac-label-caption);
@@ -70,6 +70,9 @@
 .line[data-type='hunk'],
 .line[data-type='meta'] {
   color: var(--ac-label-caption);
+}
+.line[data-type='meta'], .line[data-type='hunk'] {
+  font-size: .92em;
 }
 
 .toolbar { flex-wrap: wrap; gap: 4px; }

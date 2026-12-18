@@ -19,7 +19,7 @@ export default function ContextMeter({ context, onOpen }: {
           stroke={ratio >= .9 ? 'var(--ac-state-error)' : ratio >= .7 ? 'var(--ac-state-warn)' : 'var(--ac-brand-ink)'}
           strokeDasharray="1" strokeDashoffset={1 - Math.min(ratio, 1)} transform="rotate(-90 8 8)" />
       </svg>
-      {pct}
+      <span>{pct}</span>
     </button>
   )
 }

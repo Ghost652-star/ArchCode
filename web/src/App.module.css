@@ -10,7 +10,7 @@
 
 /* 只有离散的折叠/展开切换才给轨道过渡(§11.3 动效纪律) */
 .frame[data-animating] {
-  transition: grid-template-columns var(--ac-dur-slow) var(--ac-ease-out);
+  transition: grid-template-columns 200ms var(--ac-ease-out);
 }
 
 /* 拖拽按指针节奏写宽度,加过渡会让列边脱离指针 */
@@ -85,12 +85,11 @@
   display: flex;
   align-items: center;
   gap: var(--ac-space-4);
-  height: 52px;
+  height: var(--ac-header-height);
   color: var(--ac-label-tertiary);
-  padding: 0 20px;
-  border-bottom: 0.5px solid var(--ac-border-l2);
-  background: color-mix(in srgb, var(--ac-bg-base) 82%, transparent);
-  backdrop-filter: blur(8px);
+  padding: 0 18px;
+  border-bottom: 1px solid var(--ac-border-l1);
+  background: var(--ac-bg-base);
 }
 
 .mainTitle {
@@ -176,33 +175,36 @@
   overflow-y: auto;
   scrollbar-gutter: stable;
   /* 两侧 = 输入卡留白 + 16(§4:同轴规则) */
-  padding: 16px calc((100% - min(var(--ac-content-width), 100%)) / 2 + 16px);
+  padding: 26px 24px 22px;
+  scrollbar-gutter: stable both-edges;
 }
 
 .composerSeat {
   flex: none;
   display: flex;
   justify-content: center;
-  padding: 8px 20px 20px;
+  padding: 8px 24px 16px;
 }
 .composerStack { width: 100%; min-width: 0; max-width: var(--ac-content-width); }
 .mainColumn[data-empty] .scroll { display: none; }
 .mainColumn[data-empty] .composerSeat { flex: 1; align-items: center; padding-bottom: 9vh; }
 .mainColumn[data-empty] .composerStack { max-width: 760px; }
-.intro { text-align: center; animation: rise 320ms var(--ac-ease-out); }
+.intro { margin: 0 0 22px; animation: rise 160ms var(--ac-ease-out); }
+.intro img { display: block; margin-bottom: 14px; }
+.intro p { margin: 7px 0 0; color: var(--ac-label-secondary); font-size: var(--ac-font-size-secondary); overflow-wrap: anywhere; }
 .intro h1 {
-  margin: 14px 0 30px;
+  margin: 0;
   font-size: clamp(21px, 4cqw, 30px);
-  font-weight: 600;
+  font-weight: 650;
   letter-spacing: -.03em;
   line-height: 1.4;
 }
 .suggestions {
   display: flex;
-  justify-content: center;
-  gap: clamp(4px, 2cqw, 16px);
-  margin-top: 18px;
-  animation: rise 360ms var(--ac-ease-out);
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+  animation: rise 160ms var(--ac-ease-out);
 }
 .suggestions button, .pick {
   display: flex;
@@ -215,13 +217,13 @@
   color: var(--ac-label-tertiary);
   transition: background 150ms, color 150ms, transform 150ms;
 }
+.suggestions button { background: var(--ac-bg-layer-2); }
 .suggestions button:hover {
   color: var(--ac-label-primary);
   background: var(--ac-bg-hover);
-  transform: translateY(-2px);
 }
 .suggestions button:hover svg { color: var(--ac-brand-ink); }
-.pick { background: var(--ac-brand-500); color: white; margin: auto; }
+.pick { background: var(--ac-brand-500); color: white; }
 @keyframes rise { from { opacity: 0; transform: translateY(7px); } }
 @container (width < 480px) {
   .suggestions button { font-size: 12px; padding: 7px 3px; gap: 4px; }
@@ -229,7 +231,8 @@
 }
 @media (height < 590px) {
   .intro img, .suggestions { display: none; }
-  .intro h1 { margin: 0 0 12px; font-size: 20px; }
+  .intro h1 { font-size: 20px; }
+  .intro { margin-bottom: 12px; }
   .mainColumn[data-empty] .composerSeat { padding-bottom: 8px; }
 }
 @media (height < 400px) { .intro { display: none; } }
@@ -245,7 +248,7 @@
   position: absolute;
   inset: 0 auto 0 0;
   z-index: 70;
-  width: min(340px, 90vw);
+  width: min(264px, 90vw);
   background: var(--ac-bg-base);
   box-shadow: var(--ac-shadow-3);
 }
@@ -256,13 +259,14 @@
     grid-column: auto;
     inset: 0 0 0 auto;
     z-index: 70;
-    width: min(530px, 94vw);
+    width: min(360px, 94vw);
+    animation: drawerIn 220ms var(--ac-ease-out);
     background: var(--ac-bg-base);
     box-shadow: var(--ac-shadow-3);
   }
 }
 
-@media (width < 600px) {
+@media (width < 700px) {
   .sidebarCol:not([data-drawer]) {
     display: none;
   }
@@ -318,9 +322,7 @@
   gap: 8px;
   font-size: 13px;
   border-radius: 8px;
-  border: 1px solid var(--ac-border-l1);
   padding: 5px 7px 5px 10px;
-  background: var(--ac-bg-panel);
   flex: none;
   transition: background var(--ac-dur-fast);
 }
@@ -359,7 +361,7 @@
 .overview {
   display: flex;
   flex-direction: column;
-  background: var(--ac-bg-layer-1);
+  background: var(--ac-bg-panel);
   overflow: hidden;
   outline: none;
   min-width: 0;
@@ -380,13 +382,15 @@
 .overview[data-docked] {
   grid-column: 3;
   grid-row: 1;
-  background: var(--ac-bg-panel);
+  border-left: 1px solid var(--ac-border-l1);
 }
 .overview[data-drawer]:not([data-docked]) {
   inset: 0 0 0 auto;
-  width: min(420px,94vw);
+  width: min(360px,94vw);
+  animation: drawerIn 220ms var(--ac-ease-out);
   max-height: 100dvh;
   border-radius: 16px 0 0 16px;
 }
+@keyframes drawerIn { from { transform: translateX(100%); } }
 .loading { padding: 18px; color: var(--ac-label-tertiary); }
 @keyframes overviewIn { from { transform: translateY(-5px) scale(.98); opacity: 0; } }
