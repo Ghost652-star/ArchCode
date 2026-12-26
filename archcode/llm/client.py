@@ -99,6 +99,7 @@ def is_prompt_too_long_error(error: Exception) -> bool:
 class LLMClient(ABC):
     """统一 LLM 接口。上层只消费 StreamEvent，不碰各家协议细节。"""
 
+    max_output_tokens: int = 4096
     protocol: str = ""  # 子类各自赋值："anthropic" / "openai" / "openai-compat"
 
     @abstractmethod
@@ -107,11 +108,10 @@ class LLMClient(ABC):
         conversation: ConversationManager,
         system: str = "",
         tools: list[dict[str, Any]] | None = None,
+        *,
+        max_output_tokens: int | None = None,
     ) -> AsyncIterator[StreamEvent]:
         ...
-
-    def set_max_output_tokens(self, tokens: int) -> None:
-        pass
 
     @property
     def context_window(self) -> int:
@@ -156,9 +156,6 @@ class AnthropicClient(LLMClient):
             base_url=config.base_url.rstrip("/"),
         )
 
-    def set_max_output_tokens(self, tokens: int) -> None:
-        self.max_output_tokens = tokens
-
     @property
     def context_window(self) -> int:
         # 配置显式声明(如中转新模型)优先于模型表
@@ -178,13 +175,16 @@ class AnthropicClient(LLMClient):
         conversation: ConversationManager,
         system: str = "",
         tools: list[dict[str, Any]] | None = None,
+        *,
+        max_output_tokens: int | None = None,
     ) -> AsyncIterator[StreamEvent]:
         import anthropic as _anthropic
 
+        output_limit = self.max_output_tokens if max_output_tokens is None else max_output_tokens
         messages = build_anthropic_messages(conversation.get_messages())
         kwargs: dict[str, Any] = {
             "model": self.model,
-            "max_tokens": self.max_output_tokens,
+            "max_tokens": output_limit,
             "messages": messages,
         }
         if system:
@@ -192,9 +192,11 @@ class AnthropicClient(LLMClient):
         if tools:
             kwargs["tools"] = tools
         if self.thinking:
+            if output_limit <= 1024:
+                raise LLMError("Anthropic thinking 需要输出上限大于 1024 tokens")
             kwargs["thinking"] = {
                 "type": "enabled",
-                "budget_tokens": max(self.max_output_tokens - 1, 1024),
+                "budget_tokens": output_limit - 1,
             }
 
         current_tool_name = ""
@@ -313,9 +315,6 @@ class OpenAIClient(LLMClient):
             base_url=config.base_url.rstrip("/"),
         )
 
-    def set_max_output_tokens(self, tokens: int) -> None:
-        self.max_output_tokens = tokens
-
     @property
     def context_window(self) -> int:
         if self._config_window:
@@ -333,13 +332,17 @@ class OpenAIClient(LLMClient):
         conversation: ConversationManager,
         system: str = "",
         tools: list[dict[str, Any]] | None = None,
+        *,
+        max_output_tokens: int | None = None,
     ) -> AsyncIterator[StreamEvent]:
         import openai as _openai
 
+        output_limit = self.max_output_tokens if max_output_tokens is None else max_output_tokens
         input_messages = build_openai_input(conversation.get_messages())
         kwargs: dict[str, Any] = {
             "model": self.model,
             "input": input_messages,
+            "max_output_tokens": output_limit,
             "stream": True,
         }
         if system:
@@ -356,6 +359,7 @@ class OpenAIClient(LLMClient):
             self.model, len(input_messages), len(tools or []),
         )
 
+        response_stream = None
         try:
             response_stream = await self._client.responses.create(**kwargs)
             async for event in response_stream:
@@ -398,14 +402,15 @@ class OpenAIClient(LLMClient):
                             tool_name=current_tool_name,
                             tool_id=current_call_id,
                         )
-                elif event.type == "response.completed":
+                elif event.type in ("response.completed", "response.incomplete"):
                     resp = getattr(event, "response", None)
                     usage = getattr(resp, "usage", None) if resp else None
                     details = getattr(usage, "input_tokens_details", None)
                     cache_read = getattr(details, "cached_tokens", 0) or 0
                     input_tokens = getattr(usage, "input_tokens", 0) or 0
+                    incomplete = getattr(getattr(resp, "incomplete_details", None), "reason", None)
                     yield StreamEnd(
-                        stop_reason="end_turn",
+                        stop_reason="max_tokens" if incomplete == "max_output_tokens" else "end_turn",
                         input_tokens=max(input_tokens - cache_read, 0),
                         output_tokens=getattr(usage, "output_tokens", 0) or 0,
                         cache_read=cache_read,
@@ -422,6 +427,9 @@ class OpenAIClient(LLMClient):
             raise NetworkError("模型网络连接失败") from None
         except _openai.APIStatusError as e:
             raise _status_error(e) from None
+        finally:
+            if close := getattr(response_stream, "close", None) or getattr(response_stream, "aclose", None):
+                await close()
 
 
 class OpenAICompatClient(LLMClient):
@@ -460,9 +468,6 @@ class OpenAICompatClient(LLMClient):
             base_url=config.base_url.rstrip("/"),
         )
 
-    def set_max_output_tokens(self, tokens: int) -> None:
-        self.max_output_tokens = tokens
-
     @property
     def context_window(self) -> int:
         if self._config_window:
@@ -496,9 +501,12 @@ class OpenAICompatClient(LLMClient):
         conversation: ConversationManager,
         system: str = "",
         tools: list[dict[str, Any]] | None = None,
+        *,
+        max_output_tokens: int | None = None,
     ) -> AsyncIterator[StreamEvent]:
         import openai as _openai
 
+        output_limit = self.max_output_tokens if max_output_tokens is None else max_output_tokens
         messages = build_chat_completion_messages(conversation.get_messages())
         if system:
             messages = [{"role": "system", "content": system}] + messages
@@ -506,7 +514,7 @@ class OpenAICompatClient(LLMClient):
         kwargs: dict[str, Any] = {
             "model": self.model,
             "messages": messages,
-            "max_tokens": self.max_output_tokens,
+            "max_tokens": output_limit,
             "stream": True,
             "stream_options": {"include_usage": True},
         }
@@ -516,12 +524,14 @@ class OpenAICompatClient(LLMClient):
         active_calls: dict[int, dict[str, str]] = {}
         saw_usage_end = False
         final_usage: Any = None
+        stop_reason = "end_turn"
 
         logger.debug(
             "llm request: model=%s messages=%d tools=%d",
             self.model, len(messages), len(tools or []),
         )
 
+        response = None
         try:
             response = await self._client.chat.completions.create(**kwargs)
             async for chunk in response:
@@ -531,7 +541,7 @@ class OpenAICompatClient(LLMClient):
                         cache_read = getattr(details, "cached_tokens", 0) or 0
                         prompt_tokens = chunk.usage.prompt_tokens or 0
                         yield StreamEnd(
-                            stop_reason="end_turn",
+                            stop_reason=stop_reason,
                             input_tokens=max(prompt_tokens - cache_read, 0),
                             output_tokens=chunk.usage.completion_tokens or 0,
                             cache_read=cache_read,
@@ -569,6 +579,8 @@ class OpenAICompatClient(LLMClient):
                             call["args"] += tc.function.arguments
                             yield ToolCallDelta(text=tc.function.arguments)
 
+                if choice.finish_reason == "length":
+                    stop_reason = "max_tokens"
                 if choice.finish_reason in ("tool_calls", "stop"):
                     if choice.finish_reason == "tool_calls":
                         for _idx, call in sorted(active_calls.items()):
@@ -588,7 +600,7 @@ class OpenAICompatClient(LLMClient):
                 cache_read = getattr(details, "cached_tokens", 0) or 0
                 prompt_tokens = final_usage.prompt_tokens or 0
                 yield StreamEnd(
-                    stop_reason="end_turn",
+                    stop_reason=stop_reason,
                     input_tokens=max(prompt_tokens - cache_read, 0),
                     output_tokens=final_usage.completion_tokens or 0,
                     cache_read=cache_read,
@@ -596,7 +608,7 @@ class OpenAICompatClient(LLMClient):
                 )
                 saw_usage_end = True
             if not saw_usage_end:
-                yield StreamEnd(stop_reason="end_turn")
+                yield StreamEnd(stop_reason=stop_reason)
         except _openai.AuthenticationError as e:
             raise AuthenticationError("模型鉴权失败，请检查 API Key") from None
         except _openai.RateLimitError as e:
@@ -608,6 +620,9 @@ class OpenAICompatClient(LLMClient):
             raise NetworkError("模型网络连接失败") from None
         except _openai.APIStatusError as e:
             raise _status_error(e) from None
+        finally:
+            if close := getattr(response, "close", None) or getattr(response, "aclose", None):
+                await close()
 
 
 def create_client(config: ProviderConfig) -> LLMClient:

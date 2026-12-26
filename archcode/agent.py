@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -12,7 +13,10 @@ import logging
 
 from archcode.conversation.manager import ConversationManager
 from archcode.conversation.models import Message, ThinkingBlock, ToolResultBlock, ToolUseBlock
-from archcode.llm.client import LLMClient, LLMError, is_prompt_too_long_error
+from archcode.llm.client import (
+    AuthenticationError, LLMClient, LLMError, NetworkError, RateLimitError,
+    TemporaryError, is_prompt_too_long_error,
+)
 from archcode.llm.events import (
     StreamEnd,
     TextDelta,
@@ -225,6 +229,7 @@ class LLMResponse:
 class StreamCollector:
     def __init__(self) -> None:
         self.response = LLMResponse()
+        self.emitted = False
 
     async def consume(
         self, stream: AsyncIterator[StreamEvent]
@@ -235,31 +240,36 @@ class StreamCollector:
         - 折叠过的状态读 ``self.response``(text / tool_calls / thinking_blocks / stop_reason / token 用量)
         - 即时 UI 事件从 ``async for event in collector.consume(...)`` 直接拿到
         """
-        async for event in stream:
-            if isinstance(event, TextDelta):
-                self.response.text += event.text
-                yield StreamText(text=event.text)
-            elif isinstance(event, ThinkingDelta):
-                yield ThinkingText(text=event.text)
-            elif isinstance(event, ThinkingComplete):
-                self.response.thinking_blocks.append(
-                    ThinkingBlock_(thinking=event.thinking, signature=event.signature)
-                )
-            elif isinstance(event, (ToolCallStart, ToolCallDelta)):
-                pass
-            elif isinstance(event, ToolCallComplete):
-                self.response.tool_calls.append(event)
-                yield ToolUseEvent(
-                    tool_name=event.tool_name,
-                    tool_id=event.tool_id,
-                    arguments=event.arguments,
-                )
-            elif isinstance(event, StreamEnd):
-                self.response.stop_reason = event.stop_reason
-                self.response.input_tokens = event.input_tokens
-                self.response.output_tokens = event.output_tokens
-                self.response.cache_read = event.cache_read
-                self.response.cache_creation = event.cache_creation
+        try:
+            async for event in stream:
+                self.emitted = True
+                if isinstance(event, TextDelta):
+                    self.response.text += event.text
+                    yield StreamText(text=event.text)
+                elif isinstance(event, ThinkingDelta):
+                    yield ThinkingText(text=event.text)
+                elif isinstance(event, ThinkingComplete):
+                    self.response.thinking_blocks.append(
+                        ThinkingBlock_(thinking=event.thinking, signature=event.signature)
+                    )
+                elif isinstance(event, (ToolCallStart, ToolCallDelta)):
+                    pass
+                elif isinstance(event, ToolCallComplete):
+                    self.response.tool_calls.append(event)
+                    yield ToolUseEvent(
+                        tool_name=event.tool_name,
+                        tool_id=event.tool_id,
+                        arguments=event.arguments,
+                    )
+                elif isinstance(event, StreamEnd):
+                    self.response.stop_reason = event.stop_reason
+                    self.response.input_tokens = event.input_tokens
+                    self.response.output_tokens = event.output_tokens
+                    self.response.cache_read = event.cache_read
+                    self.response.cache_creation = event.cache_creation
+        finally:
+            if close := getattr(stream, "aclose", None):
+                await close()
 
 
 # ---------------------------------------------------------------------------
@@ -405,12 +415,13 @@ class Agent:
         system_prompt: str,
         tool_registry: ToolRegistry | None = None,
         permission_checker: PermissionChecker | None = None,
-        max_output_tokens: int = 4096,
+        max_output_tokens: int | None = None,
         max_iterations: int = 50,
         work_dir: str | Path | None = None,
         plan_mode: bool = False,
         compression: CompressionConfig | None = None,
         instruction_loader: InstructionDocumentLoader | None = None,
+        tool_result_namespace: str | None = None,
     ) -> None:
         self._client = client
         self._base_system_prompt = system_prompt
@@ -430,7 +441,7 @@ class Agent:
             MemoryManager(self._work_dir) if self._work_dir is not None else None
         )
         self._memory_tasks: set[asyncio.Task[None]] = set()
-        self._client.set_max_output_tokens(max_output_tokens)
+        self._max_output_tokens = max_output_tokens
         if plan_mode:
             self.set_plan_mode(True)
 
@@ -464,6 +475,8 @@ class Agent:
         self._recovery_state: RecoveryState = RecoveryState()
         if compression is not None and compression.enabled and work_dir is not None:
             self._session_dir: Path | None = ensure_session_dir(work_dir)
+            if tool_result_namespace:
+                self._session_dir = self._session_dir / tool_result_namespace
             self._auto_compact_breaker = CompactCircuitBreaker(
                 max_failures=compression.max_summary_failures
             )
@@ -1068,6 +1081,18 @@ class Agent:
         user_input: str,
         conversation: ConversationManager,
     ) -> AsyncIterator[AgentEvent]:
+        client = self._client
+        recorder = self._progress_recorder
+        request_options = {}
+        if self._max_output_tokens is not None:
+            request_options["max_output_tokens"] = self._max_output_tokens
+        def report_context() -> None:
+            if recorder is not None:
+                recorder.record_context(
+                    conversation.current_tokens(), client.context_window,
+                    request_options.get("max_output_tokens", getattr(client, "max_output_tokens", 4096)),
+                )
+
         instruction_diagnostics = self._refresh_project_instructions()
         if instruction_diagnostics:
             yield InstructionDiagnosticsEvent(diagnostics=instruction_diagnostics)
@@ -1202,7 +1227,7 @@ class Agent:
                         pass
 
                     if should_auto_compact(
-                        conversation.current_tokens(), self._client.context_window
+                        conversation.current_tokens(), client.context_window
                     ):
                         # Layer 2: 摘要
                         # 用 on_started 回调:真正开始调 LLM 才标记 started,
@@ -1217,6 +1242,9 @@ class Agent:
                         def _on_started() -> None:
                             if not started_flag:
                                 started_flag.append("started")
+                                if recorder is not None:
+                                    report_context()
+                                    recorder.start_compression("auto")
                                 if observe := getattr(self, "_web_compression", None):
                                     observe("auto")
 
@@ -1224,8 +1252,8 @@ class Agent:
                             tool_schemas = self._tool_schemas()
                             event = await auto_compact(
                                 conversation=conversation,
-                                client=self._client,
-                                context_window=self._client.context_window,
+                                client=client,
+                                context_window=client.context_window,
                                 session_dir=self._session_dir,
                                 recovery=self._recovery_state,
                                 tool_schemas=tool_schemas,
@@ -1244,6 +1272,8 @@ class Agent:
                                 on_text_delta=_on_progress,
                                 on_started=_on_started,
                             )
+                            if recorder is not None and started_flag:
+                                recorder.finish_compression(conversation.current_tokens(), isinstance(event, CompactEvent))
                             # 只在 started_flag 非空时才发任何进度事件
                             if started_flag:
                                 yield CompactStarted(mode="auto")
@@ -1274,12 +1304,16 @@ class Agent:
                                     summary_preview=snippet,
                                 )
                         except Exception as e:
+                            if recorder is not None:
+                                recorder.finish_compression(conversation.current_tokens(), False)
                             # 摘要异常不能阻塞 agent loop
                             msg = f"自动压缩异常: {type(e).__name__}: {e}"
                             conversation.add_system_reminder(f"[compression] {msg}")
                             if started_flag:
                                 yield CompactStarted(mode="auto")
                                 yield CompactFinished(success=False, error=msg)
+
+                report_context()
 
                 # 构造 LLM 响应收集器
                 # ``result_collector`` 在 force-compact 重试成功后会被替换为新收集器
@@ -1289,29 +1323,33 @@ class Agent:
 
                 try:
                     stream_iter = result_collector.consume(
-                        self._client.stream(
+                        client.stream(
                             conversation,
                             system=self._system_prompt,
                             tools=self._tool_schemas(),
+                            **request_options,
                         )
                     )
-                    while True:
-                        # 每 yield 一次前检查 abort — 取消的话立刻 break,
-                        # 不会把 StreamEnd / partial text 加进 conversation
-                        if abort.is_set():
-                            break
-                        try:
-                            event = await anext(stream_iter)
-                        except StopAsyncIteration:
-                            break
-                        yield event
-                        if abort.is_set():
-                            break
+                    async with aclosing(stream_iter):
+                        while True:
+                            # 每 yield 一次前检查 abort — 取消的话立刻 break,
+                            # 不会把 StreamEnd / partial text 加进 conversation
+                            if abort.is_set():
+                                break
+                            try:
+                                event = await anext(stream_iter)
+                            except StopAsyncIteration:
+                                break
+                            yield event
+                            if abort.is_set():
+                                break
 
                 except LLMError as e:
                     # prompt 超出窗口 → 触发 force-compact 重试一次
                     if (
-                        self._compression is not None
+                        not result_collector.emitted
+                        and not isinstance(e, (AuthenticationError, RateLimitError, NetworkError, TemporaryError))
+                        and self._compression is not None
                         and self._compression.enabled
                         and self._session_dir is not None
                         and is_prompt_too_long_error(e)
@@ -1327,6 +1365,9 @@ class Agent:
                         def _on_force_started() -> None:
                             if not force_started_flag:
                                 force_started_flag.append("started")
+                                if recorder is not None:
+                                    report_context()
+                                    recorder.start_compression("force")
                                 if observe := getattr(self, "_web_compression", None):
                                     observe("force")
 
@@ -1334,8 +1375,8 @@ class Agent:
                             tool_schemas = self._tool_schemas()
                             compact_event = await force_compact(
                                 conversation=conversation,
-                                client=self._client,
-                                context_window=self._client.context_window,
+                                client=client,
+                                context_window=client.context_window,
                                 session_dir=self._session_dir,
                                 recovery=self._recovery_state,
                                 tool_schemas=tool_schemas,
@@ -1353,6 +1394,8 @@ class Agent:
                                 on_text_delta=_on_force_progress,
                                 on_started=_on_force_started,
                             )
+                            if recorder is not None and force_started_flag:
+                                recorder.finish_compression(conversation.current_tokens(), isinstance(compact_event, CompactEvent))
                             # 仅在真的进 LLM 之后,才把 Started/Progress 事件投出去
                             if force_started_flag:
                                 yield CompactStarted(mode="force")
@@ -1372,25 +1415,33 @@ class Agent:
                                         summary_preview=snippet,
                                     )
                                 # 重试一次
+                                report_context()
                                 retry_collector = StreamCollector()
                                 try:
-                                    async for event in retry_collector.consume(
-                                        self._client.stream(
+                                    retry_stream = retry_collector.consume(
+                                        client.stream(
                                             conversation,
                                             system=self._system_prompt,
                                             tools=self._tool_schemas(),
+                                            **request_options,
                                         )
-                                    ):
-                                        yield event
+                                    )
+                                    async with aclosing(retry_stream):
+                                        async for event in retry_stream:
+                                            if abort.is_set():
+                                                break
+                                            yield event
+                                            if abort.is_set():
+                                                break
                                     result_collector = retry_collector
-                                except LLMError:
+                                except LLMError as retry_error:
                                     # 重试仍失败 → 走错误路径
                                     log.error(
                                         "LLM error: %s (retry after force-compact)",
-                                        e,
+                                        retry_error,
                                         exc_info=True,
                                     )
-                                    yield ErrorEvent(message=str(e))
+                                    yield ErrorEvent(message=str(retry_error))
                                     yield LoopComplete(
                                         total_turns=iteration, text=final_text
                                     )
@@ -1413,6 +1464,8 @@ class Agent:
                                 )
                                 return
                         except Exception as fc_err:
+                            if recorder is not None:
+                                recorder.finish_compression(conversation.current_tokens(), False)
                             fc_msg = f"[force-compact 异常] {type(fc_err).__name__}: {fc_err}"
                             log.warning("force-compact failed: %s", fc_msg)
                             if force_started_flag:
@@ -1619,6 +1672,7 @@ class Agent:
                 yield TurnComplete(turn=iteration)
         finally:
             seal_dangling_tool_calls(conversation)
+            report_context()
 
     async def run_to_completion(
         self,

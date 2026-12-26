@@ -157,6 +157,8 @@ function TaskDetail({ sessionId, task, refresh, revision }: { sessionId: string;
     } catch (e) { setError(String(e)) }
     finally { setPending(false); refresh() }
   }
+  const context = task.context ?? detail?.context
+  const ratio = context && context.window > 0 ? context.tokens / context.window : 0
   const preview = detail?.status === task.status ? detail.result_preview : task.result_preview
   const tokens = (task.input_tokens ?? 0) + (task.output_tokens ?? 0)
   return <>
@@ -174,6 +176,22 @@ function TaskDetail({ sessionId, task, refresh, revision }: { sessionId: string;
       {active && task.cancellable && <button disabled={pending} className={s.stop} onClick={cancel}>
         {pending ? '正在请求停止…' : '停止任务'}
       </button>}
+    </section>
+    <section>
+      <Heading hint={context?.running && (context.running.mode === 'force' ? '正在强制压缩' : '正在自动压缩')}>上下文</Heading>
+      {context ? <>
+        <div className={s.line}>
+          <span className={s.grow}>约 {fmtTokens(context.tokens)} / {fmtTokens(context.window)} tokens</span>
+          <small>{fmtPercent(ratio, 0)}</small>
+        </div>
+        <div className={s.progress}><i style={{ width: fmtPercent(Math.min(1, ratio)) }}/></div>
+        <small>输出上限 {context.output_limit.toLocaleString('zh-CN')} · 自动压缩 {context.auto_count} 次 · 强制压缩 {context.force_count} 次</small>
+        {context.history.map((entry, i) => <div className={s.step} key={i}>
+          <Status value={entry.success ? 'completed' : 'failed'}/>
+          <span className={s.grow}>{entry.mode === 'force' ? '强制压缩' : '自动压缩'}</span>
+          <small>{entry.success ? fmtTokens(entry.before_tokens) + ' → ' + fmtTokens(entry.after_tokens) : '失败'}</small>
+        </div>)}
+      </> : <small>上下文统计暂不可用</small>}
     </section>
     {!!detail?.steps?.length && <section>
       <Heading hint={detail.truncated || task.tool_calls > detail.steps.length ? '部分记录' : null}>执行记录</Heading>

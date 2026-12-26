@@ -16,6 +16,15 @@ export interface Task {
   cancellable?: boolean
   steps?: { label: string; status: string; elapsed?: number }[]
   truncated?: boolean
+  context?: {
+    tokens: number
+    window: number
+    output_limit: number
+    auto_count: number
+    force_count: number
+    running?: { mode: 'auto' | 'force'; before_tokens: number }
+    history: { mode: 'auto' | 'force'; before_tokens: number; after_tokens: number; success: boolean }[]
+  } | null
 }
 
 export interface Compression {

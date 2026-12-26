@@ -7,6 +7,7 @@ from collections import deque
 from contextvars import ContextVar
 from email.utils import parsedate_to_datetime
 from functools import wraps
+from contextlib import aclosing
 
 child = ContextVar("child", default=False)
 report = ContextVar("report", default=None)
@@ -96,9 +97,10 @@ def scheduled(fn):
             try:
                 if child.get() and report.get():
                     notify("", 0)
-                async for event in fn(self, *args, **kwargs):
-                    emitted = True
-                    yield event
+                async with aclosing(fn(self, *args, **kwargs)) as stream:
+                    async for event in stream:
+                        emitted = True
+                        yield event
                 return
             except (RateLimitError, NetworkError, TemporaryError) as error:
                 delay = min(p["retry_max_seconds"], p["retry_initial_seconds"] * 2**min(attempt,20))

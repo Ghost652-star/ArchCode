@@ -105,7 +105,7 @@ class SkillExecutor:
         fork_conv = self._build_fork_context(manifest.context, parent_conv)
         fork_conv.add_user(rendered)  # 渲染后的 SOP 作任务(对话末尾)
 
-        from archcode.agent import Agent  # 延迟导入避免循环
+        from archcode.runtime import build_child_agent  # 延迟导入避免循环
         from archcode.agents.task_manager import SubAgentRunner
         from archcode.permissions import PermissionChecker, PermissionMode
         from archcode.permissions.sandbox import PathSandbox
@@ -114,18 +114,11 @@ class SkillExecutor:
             mode=PermissionMode.DONT_ASK,  # fork worker(§10;工具集已被 allowedTools 锁死)
             sandbox=PathSandbox(agent._work_dir) if agent._work_dir else None,
         )
-        sub = Agent(
-            client=agent._client,
-            system_prompt=agent._system_prompt,  # fork 继承父 system_prompt(§5.1)
-            tool_registry=filtered_registry,
-            permission_checker=checker,
-            max_iterations=agent._max_iterations,
-            work_dir=agent._work_dir,
+        sub = build_child_agent(
+            agent, agent._client, agent._system_prompt, filtered_registry,
+            checker, agent._max_iterations,
         )
-        sub._hook_engine = agent._hook_engine
-        sub._skill_loader = agent._skill_loader
         sub.is_fork = True
-        sub._spawned = True  # 日志 who 列:skill fork 的子 agent 标 "sub"
 
         runner = SubAgentRunner(sub, fork_conv, inject_task=False)
         task_id = task_manager.launch(runner, task="", name=manifest.name)

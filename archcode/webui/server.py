@@ -1036,7 +1036,6 @@ def api_model_switch(body: dict):
         if rt.running or rt.model_choice is not None:
             continue
         rt.agent._client = create_client(provider)
-        rt.agent._client.set_max_output_tokens(provider.max_output_tokens)
     return {"ok": True, "model": provider.model}
 
 

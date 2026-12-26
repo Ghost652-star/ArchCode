@@ -160,10 +160,11 @@ class ForceCompactBreaker:
 
 
 def compute_compact_threshold(context_window: int, manual: bool = False) -> int:
-    """``context_window - 20K 预留 - 13K(自动)/ 3K(手动)余量``。"""
+    """应用固定预留，小窗口的触发下限为窗口的一半。"""
     effective = context_window - SUMMARY_OUTPUT_RESERVE
     margin = MANUAL_COMPACT_SAFETY_MARGIN if manual else AUTO_COMPACT_SAFETY_MARGIN
-    return effective - margin
+    threshold = effective - margin
+    return max(1, context_window // 2, threshold)
 
 
 def should_auto_compact(current_tokens: int, context_window: int) -> bool:
@@ -375,6 +376,7 @@ async def _summarize(
     for attempt in range(max_retries):
         summary_conv = ConversationManager()
         summary_conv.history = _build_summary_messages(remaining_groups)
+        emitted = False
         try:
             llm_output = ""
             system_prompt = SUMMARY_PROMPT
@@ -385,6 +387,7 @@ async def _summarize(
                     + summary_focus.strip()
                 )
             async for event in client.stream(summary_conv, system=system_prompt):
+                emitted = True
                 if isinstance(event, TextDelta):
                     llm_output += event.text
                     if on_text_delta is not None:
@@ -404,7 +407,7 @@ async def _summarize(
             break
         except LLMError as e:
             last_error = e
-            if not is_prompt_too_long_error(e):
+            if emitted or not is_prompt_too_long_error(e):
                 logger.warning("summary non-prompt error: %s", e)
                 break
             # drop oldest 1/5

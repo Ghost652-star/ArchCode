@@ -160,7 +160,6 @@ class SessionRuntime:
             raise ValueError(f"provider not found: {name}")
         p = provider if model == provider.model else replace(provider, model=model)
         self.agent._client = create_client(p)
-        self.agent._client.set_max_output_tokens(p.max_output_tokens)
 
     def record_usage(self, event) -> None:
         """单轮 LLM 用量:进会话累计;会话已落盘时同步进 .meta。"""
@@ -243,7 +242,6 @@ class WorkspaceRuntime:
         if provider is not None and self.providers and provider is not self.providers[0]:
             # build_agent_sync 固定用配置第一个供应商建 client,这里换绑选中的
             agent._client = create_client(provider)
-            agent._client.set_max_output_tokens(provider.max_output_tokens)
         # worktree 后台清理:Web 端事件循环已就绪,惰性启动(§6.2)
         wt_manager = getattr(agent, "_worktree_manager", None)
         if wt_manager is not None:

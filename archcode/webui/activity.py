@@ -7,6 +7,7 @@ import re
 import tempfile
 import time
 from pathlib import Path
+from copy import deepcopy
 
 from archcode.logctx import get_task_id
 
@@ -60,6 +61,8 @@ class ActivityStore:
         for row in [*self._tasks.values(), *self._compressions.values()]:
             if row.get("status") == "running":
                 row.update(status="interrupted")
+                if row.get("context"):
+                    row["context"].pop("running", None)
                 for step in row.get("steps", []):
                     if step["status"] == "running":
                         step["status"] = "interrupted"
@@ -202,6 +205,9 @@ class ActivityStore:
     def step(self, task_id, **step):
         self._record("step", {"id": task_id, "step": step})
 
+    def task_context(self, task_id, context):
+        self._record("task", {"id": task_id, "context": deepcopy(context)})
+
     def finish(self, bg):
         self._live.pop(bg.id, None)
         if self._closed or bg.id not in self._tasks:
@@ -210,7 +216,11 @@ class ActivityStore:
         for step in row["steps"]:
             if step["status"] == "running":
                 self.step(bg.id, id=step["id"], status="cancelled" if bg.status == "cancelled" else "interrupted")
+        context = deepcopy(bg.progress.context)
+        if context:
+            context.pop("running", None)
         self._record("task", dict(id=bg.id, status=bg.status, ended_at=_now(),
+                                  context=context,
                                   elapsed=(bg.end_time or time.monotonic()) - bg.start_time,
                                   result_preview=_preview(bg.result, 2000), activity="",
                                   input_tokens=bg.progress.input_tokens,
@@ -222,6 +232,8 @@ class ActivityStore:
         bg = self._live.get(task_id)
         result["cancellable"] = bool(bg and bg.cancel)
         if bg:
+            if bg.progress.context:
+                result["context"] = deepcopy(bg.progress.context)
             if getattr(bg, "wait_reason", ""):
                 result["status"] = ("retrying" if "重试" in bg.wait_reason else
                                     "rate_limited" if "限流" in bg.wait_reason else "queued")

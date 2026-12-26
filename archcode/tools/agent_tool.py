@@ -14,7 +14,6 @@ is_fork 内存标记 + caller 拦截是防递归兜底(§5.5)——主手段是�
 
 from __future__ import annotations
 
-import copy
 import logging
 import time
 import uuid
@@ -746,22 +745,9 @@ class AgentTool(Tool):
         clone_replacement_state: bool,
         work_dir: Any = None,
     ) -> Any:
-        from archcode.agent import Agent  # 延迟导入:避免模块级循环依赖
+        from archcode.runtime import build_child_agent
 
-        sub = Agent(
-            client=client,
-            system_prompt=system_prompt,
-            tool_registry=registry,
-            permission_checker=checker,
-            max_iterations=max_iterations,
-            work_dir=work_dir if work_dir is not None else parent._work_dir,
+        return build_child_agent(
+            parent, client, system_prompt, registry, checker, max_iterations,
+            inherit_tool_history=clone_replacement_state, work_dir=work_dir,
         )
-        # 基础设施共享(§6.2):hook 引擎与 skill 目录复用父的
-        sub._hook_engine = parent._hook_engine
-        sub._skill_loader = parent._skill_loader
-        sub._spawned = True  # 日志 who 列:子 agent 的主线行标 "sub"
-        # fork 克隆父的替换状态(§5.2):父子共享 tool_use_id 决策一致,
-        # 保住共享 prompt-cache 前缀字节级一致(context/Layer1 决策冻结)
-        if clone_replacement_state:
-            sub._replacement_state = copy.deepcopy(parent._replacement_state)
-        return sub

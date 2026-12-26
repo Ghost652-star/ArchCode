@@ -63,12 +63,21 @@ with tempfile.TemporaryDirectory(prefix="ArchCode 测试 ") as tmp:
             post("/api/settings/user",dict(key="providers",items=[provider]),"PUT")
             post("/api/chat",dict(session_id=session["session_id"],text="test"))
             import time
-            for _ in range(120):
-                if Mock.count>=2:
+            # The provider's request count advances before the SSE run finishes.
+            # Wait for the backend to release the session before testing migration.
+            view_url = base + f"/api/sessions/{session['session_id']}/view"
+            deadline = time.monotonic() + 20
+            while time.monotonic() < deadline:
+                with client.open(view_url, timeout=3) as response:
+                    view = json.load(response)
+                if not view["running"]:
+                    assert "LOCAL_SUCCESS" in json.dumps(view["history"])
                     break
                 time.sleep(.1)
+            else:
+                raise AssertionError("Session did not finish before storage migration")
             mock.shutdown()
-            assert Mock.count>=2 and Mock.same,Mock.count
+            assert Mock.count >= 2 and Mock.same, Mock.count
 
         assert json.load(client.open(base+"/api/settings/user"))["exists"]
         export = Path(post("/api/desktop/storage",{"action":"models"})["path"])

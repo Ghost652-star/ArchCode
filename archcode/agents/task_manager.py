@@ -31,6 +31,7 @@ class ProgressInfo:
     input_tokens: int = 0
     output_tokens: int = 0
     last_activity: str = ""
+    context: dict[str, Any] | None = None
 
 
 def describe_tool_call(tool_name: str, args: dict[str, Any] | None) -> str:
@@ -97,6 +98,32 @@ class ProgressRecorder:
         if not failed and tc is not None and tc.tool_name in ("ReadFile", "WriteFile", "EditFile"):
             store.tool_file(tc.tool_name, (tc.arguments or {}).get("file_path"), work_dir)
         store.step(self.bg.id, id=tool_id, status="failed" if failed else "completed", elapsed=elapsed)
+
+    def record_context(self, tokens: int, window: int, output_limit: int) -> None:
+        if self.info.context is None:
+            self.info.context = {"auto_count": 0, "force_count": 0, "history": []}
+        self.info.context.update(tokens=tokens, window=window, output_limit=output_limit)
+
+    def start_compression(self, mode: str) -> None:
+        context = self.info.context
+        context["running"] = {"mode": mode, "before_tokens": context["tokens"]}
+        self._publish_context()
+
+    def finish_compression(self, tokens: int, success: bool) -> None:
+        context = self.info.context
+        pending = context.pop("running", None) if context else None
+        if not pending:
+            return
+        if success:
+            context[pending["mode"] + "_count"] += 1
+        context["tokens"] = tokens
+        context["history"].append({**pending, "after_tokens": tokens, "success": success})
+        del context["history"][:-20]
+        self._publish_context()
+
+    def _publish_context(self) -> None:
+        if self.bg and self.bg.activity:
+            self.bg.activity.task_context(self.bg.id, self.info.context)
 
     def record_usage(self, input_tokens: int, output_tokens: int) -> None:
         """累计制:agent 每轮把自身累计总量传入(非增量)。"""
@@ -285,10 +312,14 @@ class SubAgentRunner:
     async def run_to_completion(self, task: str) -> str:
         if self._inject_task:
             self._conversation.add_user(task)
+        from archcode.context.manager import retain_inherited_tool_results
         from archcode.llm.scheduler import child
         token = child.set(True)
         try:
-            result = await self.agent.run_to_completion("", self._conversation)
+            with retain_inherited_tool_results(
+                self._conversation, getattr(self.agent, "_replacement_state", None),
+            ):
+                result = await self.agent.run_to_completion("", self._conversation)
         finally:
             child.reset(token)
         self.total_input_tokens = int(getattr(self.agent, "total_input_tokens", 0) or 0)

@@ -20,7 +20,8 @@
 from __future__ import annotations
 
 import os
-import shutil
+from collections import Counter
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -98,6 +99,7 @@ def persist_tool_result(
     内容相同的 tool_result 必须得到相同的 preview 字符串,否则 prompt cache
     前缀会断。
     """
+    session_dir.mkdir(parents=True, exist_ok=True)
     file_path = session_dir / f"{tool_use_id}.txt"
     try:
         fd = os.open(str(file_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL)
@@ -376,6 +378,33 @@ def apply_tool_result_budget(
     return records
 
 
+_active_result_references: Counter[Path] = Counter()
+
+
+@contextmanager
+def retain_inherited_tool_results(conversation, state):
+    """Keep files referenced by a live fork available during parent compaction."""
+    if state is None:
+        yield
+        return
+    paths = {
+        path
+        for message in conversation.history
+        for result in message.tool_results
+        if (value := state.replacements.get(result.tool_use_id))
+        and (path := Path(value)).is_absolute()
+        and path.suffix == ".txt"
+    }
+    _active_result_references.update(paths)
+    try:
+        yield
+    finally:
+        for path in paths:
+            _active_result_references[path] -= 1
+            if not _active_result_references[path]:
+                del _active_result_references[path]
+
+
 def cleanup_tool_results(
     session_dir: Path,
     *,
@@ -383,26 +412,20 @@ def cleanup_tool_results(
 ) -> None:
     """压缩完成后删除不再被 history 引用的落盘工具结果。
 
-    ``retained_tool_use_ids`` 为 ``None`` 时保持旧行为：清空整个目录。
+    ``retained_tool_use_ids`` 为 ``None`` 时清理当前目录内无活跃引用的文件。
     传入 keep_tail 中的 id 集合时，只保留对应的 ``<tool_use_id>.txt``，
     避免保留的原始工具结果 preview 指向已删除文件。
 
     必须在 ``conversation.replace_history(...)`` 之后调用 —— 失败路径
     不清理，避免新旧状态混搭。
     """
-    if retained_tool_use_ids is None:
-        if session_dir.exists():
-            shutil.rmtree(session_dir, ignore_errors=True)
-        session_dir.mkdir(parents=True, exist_ok=True)
+    if not session_dir.exists():
         return
-
-    session_dir.mkdir(parents=True, exist_ok=True)
-    retained_files = {f"{tool_use_id}.txt" for tool_use_id in retained_tool_use_ids}
+    retained_files = {f"{tool_use_id}.txt" for tool_use_id in retained_tool_use_ids or ()}
     for entry in session_dir.iterdir():
-        if entry.is_file() and entry.name in retained_files:
+        # Each child owns its subdirectory. The parent may compact concurrently.
+        if entry.is_dir() or entry.name in retained_files or entry in _active_result_references:
             continue
-        if entry.is_dir():
-            shutil.rmtree(entry, ignore_errors=True)
-        else:
-            entry.unlink(missing_ok=True)
+        entry.unlink(missing_ok=True)
+
 from archcode.paths import project_data_dir

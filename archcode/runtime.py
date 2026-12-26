@@ -140,7 +140,6 @@ def build_agent_sync(config, work_dir: Path, tool_registry) -> Agent:
         system_prompt=system_prompt,
         tool_registry=tool_registry,
         permission_checker=permission_checker,
-        max_output_tokens=provider.max_output_tokens,
         work_dir=work_dir,
         compression=config.compression,
         instruction_loader=InstructionDocumentLoader(),
@@ -184,3 +183,30 @@ async def connect_mcp(mcp_server_configs: list | None, tool_registry):
         except Exception as e:
             print(f"[MCP init error] {e}", file=sys.stderr)
     return mcp_manager, mcp_errors, mcp_successes
+
+
+def build_child_agent(
+    parent, client, system_prompt, registry, checker, max_iterations,
+    inherit_tool_history=False, work_dir=None,
+) -> Agent:
+    """Share policy and connections while keeping each child's mutable state local."""
+    from copy import deepcopy
+    from uuid import uuid4
+
+    child = Agent(
+        client=client,
+        system_prompt=system_prompt,
+        tool_registry=registry,
+        permission_checker=checker,
+        max_iterations=max_iterations,
+        work_dir=work_dir if work_dir is not None else parent._work_dir,
+        compression=getattr(parent, "_compression", None),
+        max_output_tokens=getattr(parent, "_max_output_tokens", None) if client is parent._client else None,
+        tool_result_namespace=uuid4().hex,
+    )
+    child._hook_engine = parent._hook_engine
+    child._skill_loader = parent._skill_loader
+    child._spawned = True
+    if inherit_tool_history:
+        child._replacement_state = deepcopy(parent._replacement_state)
+    return child
