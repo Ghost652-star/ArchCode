@@ -141,6 +141,7 @@ export const api = {
       after: number
       permissions: WireEvent[]
       queued_count: number
+      active_tool_ids: string[]
     }>(`/api/sessions/${sessionId}/view`),
 
   chat: (sessionId: string, text: string, clientMessageId: string, references?: string[]) =>

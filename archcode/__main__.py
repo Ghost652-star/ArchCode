@@ -56,6 +56,7 @@ async def _run_prompt(
         _log.error("oneshot run failed: %s", e)
         raise
     finally:
+        await agent.stop_background_work()
         session.close()
         if mcp_manager is not None:
             await mcp_manager.shutdown()

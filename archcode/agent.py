@@ -1,15 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
 from contextlib import aclosing
+from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
+from uuid import uuid4
 
 from pydantic import ValidationError
-
-import asyncio
-import logging
 
 from archcode.conversation.manager import ConversationManager
 from archcode.conversation.models import Message, ThinkingBlock, ToolResultBlock, ToolUseBlock
@@ -47,7 +48,7 @@ from archcode.context.compactor import (
     ForceCompactBreaker,
     auto_compact,
     force_compact,
-    should_auto_compact,
+    compute_compact_threshold,
 )
 from archcode.context.manager import (
     ContentReplacementState,
@@ -227,7 +228,8 @@ class LLMResponse:
 
 
 class StreamCollector:
-    def __init__(self) -> None:
+    def __init__(self, *, emit_tool_uses: bool = True) -> None:
+        self.emit_tool_uses = emit_tool_uses
         self.response = LLMResponse()
         self.emitted = False
 
@@ -256,11 +258,12 @@ class StreamCollector:
                     pass
                 elif isinstance(event, ToolCallComplete):
                     self.response.tool_calls.append(event)
-                    yield ToolUseEvent(
-                        tool_name=event.tool_name,
-                        tool_id=event.tool_id,
-                        arguments=event.arguments,
-                    )
+                    if self.emit_tool_uses:
+                        yield ToolUseEvent(
+                            tool_name=event.tool_name,
+                            tool_id=event.tool_id,
+                            arguments=event.arguments,
+                        )
                 elif isinstance(event, StreamEnd):
                     self.response.stop_reason = event.stop_reason
                     self.response.input_tokens = event.input_tokens
@@ -340,7 +343,7 @@ def seal_dangling_tool_calls(conversation: ConversationManager) -> None:
         seal_blocks = [
             ToolResultBlock(
                 tool_use_id=block.tool_use_id,
-                content="[中断] 工具调用未完成(会话被打断或出错),此为占位结果。",
+                content="[中断] 工具执行结果未知。请核对文件和命令的实际状态，再决定是否重试。",
                 is_error=True,
             )
             for block in missing
@@ -473,10 +476,16 @@ class Agent:
         self._compression: CompressionConfig | None = compression
         self._replacement_state: ContentReplacementState = ContentReplacementState()
         self._recovery_state: RecoveryState = RecoveryState()
-        if compression is not None and compression.enabled and work_dir is not None:
-            self._session_dir: Path | None = ensure_session_dir(work_dir)
-            if tool_result_namespace:
-                self._session_dir = self._session_dir / tool_result_namespace
+        self._tool_result_root = (
+            ensure_session_dir(work_dir)
+            if compression is not None and compression.enabled and work_dir is not None
+            else None
+        )
+        if self._tool_result_root is not None:
+            self._session_dir: Path | None = self._tool_result_root / (
+                tool_result_namespace or f"run-{uuid4().hex}"
+            )
+            self._session_dir.mkdir(parents=True, exist_ok=True)
             self._auto_compact_breaker = CompactCircuitBreaker(
                 max_failures=compression.max_summary_failures
             )
@@ -678,11 +687,33 @@ class Agent:
         if conv is not None:
             conv.refresh_active_skills_pin(self.active_skills)
 
+    @property
+    def has_background_work(self) -> bool:
+        manager = getattr(self, "_task_manager", None)
+        return bool(manager and manager.active) or any(
+            not task.done() for task in self._memory_tasks
+        )
+
+    async def stop_background_work(self, *, reset_session: bool = False) -> None:
+        manager = getattr(self, "_task_manager", None)
+        tasks = tuple(self._memory_tasks)
+        for task in tasks:
+            task.cancel()
+        if manager is not None:
+            if reset_session:
+                await manager.reset_session()
+            else:
+                await manager.cancel_and_wait()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     def _schedule_memory_extraction(self, conversation: ConversationManager) -> None:
         """最终回复后后台提取记忆，绝不阻塞用户拿到结果。"""
-        if self._memory_manager is None:
+        if self._memory_manager is None or self._spawned:
             return
-        task = asyncio.create_task(self._memory_manager.extract(self._client, conversation))
+        snapshot = copy(conversation)
+        snapshot.history = list(conversation.history)
+        task = asyncio.create_task(self._memory_manager.extract(self._client, snapshot))
         self._memory_tasks.add(task)
         task.add_done_callback(self._memory_tasks.discard)
 
@@ -1076,6 +1107,31 @@ class Agent:
         tasks = [run_one(tc) for tc in calls]
         return list(await asyncio.gather(*tasks))
 
+    def auto_compact_threshold(self, context_window: int) -> int | None:
+        config = self._compression
+        if config is None or not config.enabled:
+            return None
+        return compute_compact_threshold(
+            context_window,
+            summary_output_reserve=config.summary_output_reserve,
+            auto_safety_margin=config.auto_safety_margin,
+        )
+
+    def bind_tool_result_session(self, session_id: str | None) -> None:
+        if self._tool_result_root is None or session_id is None:
+            return
+        if not session_id or session_id in (".", "..") or any(
+            separator in session_id for separator in ("/", "\\", ":")
+        ):
+            raise ValueError("Invalid session ID for tool results")
+        directory = self._tool_result_root / f"session-{session_id}"
+        if self._session_dir != directory:
+            self._session_dir = directory
+            self._replacement_state = ContentReplacementState()
+            self._recovery_state = RecoveryState()
+            self._auto_compact_breaker.record_success()
+            self._force_compact_breaker.record_success()
+
     async def run(
         self,
         user_input: str,
@@ -1113,6 +1169,7 @@ class Agent:
         # 日志关联(logging plan):有会话 ID 时重绑 session 列;
         # 子 agent 对话未绑 Session → 不动,保留继承值
         sid = conversation.session_id
+        self.bind_tool_result_session(sid)
         if sid:
             from archcode.logctx import set_session_id
 
@@ -1131,6 +1188,21 @@ class Agent:
         iteration = 0
         consecutive_unknown = 0
         final_text = ""
+        continuation_parts: list[str] = []
+        continue_output = False
+
+        def request_conversation() -> ConversationManager:
+            if not continue_output:
+                return conversation
+            request = copy(conversation)
+            request.history = [
+                *conversation.history,
+                Message(role="user", content=(
+                    "Resume directly where you stopped. If a tool call was interrupted, "
+                    "issue it again in full. Do not repeat previous content."
+                )),
+            ]
+            return request
         # 中断信号:app.py 按 Esc → self._abort_event.set()
         # loop 每轮开头 + 每个 stream 事件点检查 → 立刻退出
         abort = self._abort_event
@@ -1226,9 +1298,8 @@ class Agent:
                         # Layer 1 失败不能阻塞 agent loop,降级到原样发
                         pass
 
-                    if should_auto_compact(
-                        conversation.current_tokens(), client.context_window
-                    ):
+                    threshold = self.auto_compact_threshold(client.context_window)
+                    if threshold is not None and conversation.current_tokens() >= threshold:
                         # Layer 2: 摘要
                         # 用 on_started 回调:真正开始调 LLM 才标记 started,
                         # auto_compact 跑完后才 yield CompactStarted,避免
@@ -1259,6 +1330,7 @@ class Agent:
                                 tool_schemas=tool_schemas,
                                 breaker=self._auto_compact_breaker,
                                 manual=False,
+                                auto_threshold=threshold,
                                 keep_recent_turns=self._compression.keep_recent_turns,
                                 keep_recent_tokens=self._compression.keep_recent_tokens,
                                 keep_max_tokens=self._compression.keep_max_tokens,
@@ -1319,12 +1391,12 @@ class Agent:
                 # ``result_collector`` 在 force-compact 重试成功后会被替换为新收集器
                 # 这样下游 (record_usage_anchor / add_assistant_message) 读的就是
                 # 重试那次的 response。
-                result_collector = StreamCollector()
+                result_collector = StreamCollector(emit_tool_uses=False)
 
                 try:
                     stream_iter = result_collector.consume(
                         client.stream(
-                            conversation,
+                            request_conversation(),
                             system=self._system_prompt,
                             tools=self._tool_schemas(),
                             **request_options,
@@ -1416,11 +1488,11 @@ class Agent:
                                     )
                                 # 重试一次
                                 report_context()
-                                retry_collector = StreamCollector()
+                                retry_collector = StreamCollector(emit_tool_uses=False)
                                 try:
                                     retry_stream = retry_collector.consume(
                                         client.stream(
-                                            conversation,
+                                            request_conversation(),
                                             system=self._system_prompt,
                                             tools=self._tool_schemas(),
                                             **request_options,
@@ -1512,27 +1584,29 @@ class Agent:
                     cache_creation=result_collector.response.cache_creation,
                 )
 
-                # 处理 max_tokens 停止原因:将当前输出接续到下一轮
+                # A length stop can leave tool arguments incomplete.
                 if result_collector.response.stop_reason == "max_tokens":
-                    # 简单重试：将当前输出接续到下一轮
-                    if result_collector.response.text:
-                        conversation.add_assistant_message(result_collector.response.text)
+                    partial = result_collector.response.text
+                    if partial:
+                        conversation.add_assistant_message(partial)
+                        continuation_parts.append(partial)
+                        final_text = "".join(continuation_parts)
                     conversation.record_usage_anchor(
                         result_collector.response.input_tokens,
                         result_collector.response.output_tokens,
                         result_collector.response.cache_read,
                         result_collector.response.cache_creation,
                     )
-                    if result_collector.response.text:
-                        conversation.add_user_message(
-                            "Output token limit hit. Resume directly where you stopped. "
-                            "Do not apologize or repeat previous content."
-                        )
-                        log.debug("llm response truncated (max_tokens), continuing")
+                    if not partial.strip():
+                        yield ErrorEvent(message="模型已达到输出上限，且未生成可续写的正文。")
+                        yield LoopComplete(total_turns=iteration, text=final_text)
+                        return
+                    continue_output = True
                     yield RetryEvent(reason="max_tokens continuation")
                     continue
 
-                final_text = result_collector.response.text
+                continue_output = False
+                final_text = "".join(continuation_parts) + result_collector.response.text
 
                 # 无 tool_calls → 本轮结束，退出循环
                 if not tool_calls:
@@ -1592,6 +1666,13 @@ class Agent:
                     result_collector.response.cache_read,
                     result_collector.response.cache_creation,
                 )
+
+                for call in tool_calls:
+                    yield ToolUseEvent(
+                        tool_name=call.tool_name,
+                        tool_id=call.tool_id,
+                        arguments=call.arguments,
+                    )
 
                 # 执行工具分组：同一 batch 可并发，不同 batch 串行
                 tool_results: list[ToolResultBlock] = []
@@ -1680,9 +1761,10 @@ class Agent:
         conversation: ConversationManager,
     ) -> str:
         result = ""
-        async for event in self.run(user_input, conversation):
-            if isinstance(event, LoopComplete):
-                result = event.text
-            elif isinstance(event, ErrorEvent):
-                raise RuntimeError(event.message)
+        async with aclosing(self.run(user_input, conversation)) as events:
+            async for event in events:
+                if isinstance(event, LoopComplete):
+                    result = event.text
+                elif isinstance(event, ErrorEvent):
+                    raise RuntimeError(event.message)
         return result

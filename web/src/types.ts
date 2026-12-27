@@ -119,6 +119,7 @@ export interface ContextInfo {
   total_tokens: number
   percent: number
   window: number
+  auto_compact_at?: number | null
   breakdown?: {
     messages: number
     system: number

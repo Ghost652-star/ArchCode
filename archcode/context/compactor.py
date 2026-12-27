@@ -159,10 +159,17 @@ class ForceCompactBreaker:
 # ── 阈值计算 ──────────────────────────────────────────────────────
 
 
-def compute_compact_threshold(context_window: int, manual: bool = False) -> int:
-    """应用固定预留，小窗口的触发下限为窗口的一半。"""
-    effective = context_window - SUMMARY_OUTPUT_RESERVE
-    margin = MANUAL_COMPACT_SAFETY_MARGIN if manual else AUTO_COMPACT_SAFETY_MARGIN
+def compute_compact_threshold(
+    context_window: int,
+    manual: bool = False,
+    *,
+    summary_output_reserve: int = SUMMARY_OUTPUT_RESERVE,
+    auto_safety_margin: int = AUTO_COMPACT_SAFETY_MARGIN,
+    manual_safety_margin: int = MANUAL_COMPACT_SAFETY_MARGIN,
+) -> int:
+    """应用配置的预留量，小窗口的触发下限为窗口的一半。"""
+    effective = context_window - summary_output_reserve
+    margin = manual_safety_margin if manual else auto_safety_margin
     threshold = effective - margin
     return max(1, context_window // 2, threshold)
 
@@ -468,6 +475,7 @@ async def auto_compact(
     on_text_delta: Callable[[str], None] | None = None,
     on_started: Callable[[], None] | None = None,
     summary_focus: str = "",
+    auto_threshold: int | None = None,
 ) -> CompactEvent | str | None:
     """自动 / 手动压缩。
 
@@ -484,7 +492,7 @@ async def auto_compact(
 
     # 手动触发跳过阈值检查
     if not manual:
-        threshold = compute_compact_threshold(context_window, manual=False)
+        threshold = auto_threshold if auto_threshold is not None else compute_compact_threshold(context_window)
         if conversation.current_tokens() < threshold:
             return None
 

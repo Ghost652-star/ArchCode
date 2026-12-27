@@ -95,7 +95,7 @@ export function useSessionStream(callbacks: Callbacks) {
     const current = () => session.version === revision && session.runId === runId
     session.close = subscribeEvents(session.id, runId, after,
       event => {
-        if (current()) process(session, event)
+        if (current() && event.run_id === runId) process(session, event)
       },
       recover => {
         if (!current()) return
@@ -129,6 +129,12 @@ export function useSessionStream(callbacks: Callbacks) {
       session.stopListening()
       handlers.current.rename(session, view.session_id)
       session.items = historyToItems(view.history)
+      session.queued = view.queued_count
+      const activeTools = new Set(view.active_tool_ids)
+      for (const item of session.items) {
+        if (item.kind === 'tool' && activeTools.has(item.toolId)) item.running = true
+      }
+      session.loading = false
       if (view.running && view.run_id) {
         for (const event of view.permissions) session.rememberPermission(event)
         listen(session, view.run_id, view.after)

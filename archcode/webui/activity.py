@@ -59,7 +59,7 @@ class ActivityStore:
             except OSError:
                 log.warning("activity log unavailable")
         for row in [*self._tasks.values(), *self._compressions.values()]:
-            if row.get("status") == "running":
+            if row.get("status") in {"running", "queued", "retrying", "rate_limited"}:
                 row.update(status="interrupted")
                 if row.get("context"):
                     row["context"].pop("running", None)

@@ -163,13 +163,36 @@ def operate(root, projects, busy, body):
     return dict(report=report,entries=entries)
 
 
-async def handle(root,body):
+async def handle(root, body, *, active_writes=None):
     from archcode.webui.server import STATE
     from starlette.responses import JSONResponse
     async with LOCK:
         reg=STATE.registry
+        moving = body.get("action") == "move"
+        if reg.writes_frozen and body.get("action") in ("move", "clean", "export", "models"):
+            return JSONResponse({"detail": "数据目录已迁移，请重启应用"}, 409)
+        busy = reg.busy_count() + (active_writes() if active_writes is not None else 0)
+        if moving and not busy:
+            reg.writes_frozen = True
+        moved = False
         try:
-            result=await asyncio.to_thread(operate,root,reg.workspace_paths(),reg.running_count(),body)
+            if moving and not busy:
+                # The worker may have started copying even if its HTTP caller is cancelled.
+                worker = asyncio.create_task(asyncio.to_thread(
+                    operate, root, reg.workspace_paths(), busy, body
+                ))
+                try:
+                    result = await asyncio.shield(worker)
+                    moved = True
+                except asyncio.CancelledError:
+                    await worker
+                    moved = True
+                    raise
+            else:
+                result = await asyncio.to_thread(operate, root, reg.workspace_paths(), busy, body)
             return JSONResponse(result)
         except (OSError,KeyError,ValueError) as exc:
             return JSONResponse({"detail":str(exc) if type(exc)==ValueError else "目录不可用，请检查权限和磁盘空间"},400)
+        finally:
+            if moving and not busy and not moved:
+                reg.writes_frozen = False

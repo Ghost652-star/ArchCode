@@ -35,18 +35,18 @@ logger = logging.getLogger(__name__)
 
 
 class EventChannel:
-    """单次运行的事件缓冲 + 订阅扇出。
+    """One replay window per run. Slow subscribers share the same buffer."""
 
-    publish 追加并扇出给全部订阅者;stream(after) 先重放再跟随,直到 finish。
-    事件带自增 seq,SSE 断线可用 Last-Event-ID 续传。
-    """
-
-    def __init__(self) -> None:
+    def __init__(self, replay_limit: int = 1024) -> None:
         self.run_id = uuid.uuid4().hex
         self.base_history: list[dict] = []
         self.permissions: dict[str, dict] = {}
-        self._events: list[dict] = []
-        self._subscribers: list[asyncio.Queue] = []
+        self.text_parts: list[str] = []
+        self.text_anchor = None
+        self.active_tool_ids: set[str] = set()
+        self.tool_results: dict[str, dict] = {}
+        self._events: deque[dict] = deque(maxlen=replay_limit)
+        self._changed = asyncio.Event()
         self._done = False
         self._seq = -1
 
@@ -54,47 +54,49 @@ class EventChannel:
     def done(self) -> bool:
         return self._done
 
+    @property
+    def last_seq(self) -> int:
+        return self._seq
+
+    def can_replay(self, after: int) -> bool:
+        oldest = self._events[0]["seq"] if self._events else self._seq + 1
+        return oldest - 1 <= after <= self._seq
+
+    def _wake_subscribers(self) -> None:
+        changed, self._changed = self._changed, asyncio.Event()
+        changed.set()
+
     def publish(self, event: dict) -> None:
         self._seq += 1
-        ev = {"seq": self._seq, "run_id": self.run_id, **event}
-        self._events.append(ev)
-        for q in self._subscribers:
-            q.put_nowait(ev)
+        self._events.append({**event, "seq": self._seq, "run_id": self.run_id})
+        if not self.can_replay(-1) and self.base_history:
+            self.base_history = []
+        self._wake_subscribers()
 
     def finish(self) -> None:
         if self._done:
             return
         self._done = True
-        for q in self._subscribers:
-            q.put_nowait(None)
+        self.text_parts.clear()
+        self.text_anchor = None
+        self.active_tool_ids.clear()
+        self.tool_results.clear()
+        self.base_history = []
+        self._wake_subscribers()
 
     async def stream(self, after: int = -1) -> AsyncIterator[dict]:
-        """重放 after 之后的事件并实时跟随;运行结束时投递 None 哨兵。"""
-        i = after + 1
-        q: asyncio.Queue | None = None
-        try:
-            while True:
-                if i < len(self._events):
-                    yield self._events[i]
-                    i += 1
-                    continue
-                if self._done:
-                    return
-                if q is None:
-                    # 挂队列前的 publish 只进列表;挂上后靠 seq 去重,两路合流不丢不重
-                    q = asyncio.Queue()
-                    self._subscribers.append(q)
-                    continue
-                ev = await q.get()
-                if ev is None:
-                    return
-                if ev["seq"] < i:
-                    continue
-                i = ev["seq"] + 1
-                yield ev
-        finally:
-            if q is not None and q in self._subscribers:
-                self._subscribers.remove(q)
+        while True:
+            if not self.can_replay(after):
+                yield {"type": "stale", "run_id": self.run_id}
+                return
+            if after < self._seq:
+                event = self._events[after + 1 - self._events[0]["seq"]]
+                after = event["seq"]
+                yield event
+            elif self._done:
+                return
+            else:
+                await self._changed.wait()
 
 
 @dataclass
@@ -129,6 +131,8 @@ class SessionRuntime:
 
     def bind_activity(self):
         manager = getattr(self.workspace, "session_manager", None)
+        if self.session is not None:
+            self.accepted_messages = getattr(self.session, "accepted_messages", self.accepted_messages)
         if self.activity or self.session is None or not manager:
             return
         try:
@@ -146,6 +150,14 @@ class SessionRuntime:
     @property
     def running(self) -> bool:
         return self.run_task is not None and not self.run_task.done()
+
+    @property
+    def busy(self) -> bool:
+        return (
+            self.running
+            or bool(self.pending)
+            or bool(getattr(self.agent, "has_background_work", False))
+        )
 
     def apply_model_choice(self) -> None:
         """按 model_choice 重建 agent._client(幂等;查不到供应商抛 ValueError)。
@@ -302,6 +314,7 @@ class RuntimeRegistry:
 
     def __init__(self, max_concurrent_runs: int = 4) -> None:
         self.workspaces: dict[str, WorkspaceRuntime] = {}
+        self.writes_frozen = False
         self.sessions: dict[str, SessionRuntime] = {}
         self.max_concurrent_runs = max_concurrent_runs
         self.default_provider_name: str | None = None  # 全局默认供应商(唯一事实源)
@@ -346,6 +359,9 @@ class RuntimeRegistry:
     def running_count(self) -> int:
         return sum(1 for rt in self.sessions.values() if rt.running)
 
+    def busy_count(self) -> int:
+        return sum(1 for rt in self.sessions.values() if rt.busy)
+
     def materialize(self, rt: SessionRuntime) -> None:
         """草稿落盘后更新注册表键(临时 id → 文件 id)。
 
@@ -362,12 +378,22 @@ class RuntimeRegistry:
                 self._aliases[key] = rt.session_id
                 break
 
-    async def shutdown(self) -> None:
+    async def stop_runs(self) -> None:
+        self.writes_frozen = True
         tasks = [rt.run_task for rt in self.sessions.values() if rt.running]
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        for rt in tuple(self.sessions.values()):
+            stop = getattr(rt.agent, "stop_background_work", None)
+            if stop is not None:
+                await stop()
+            if rt.events is not None:
+                rt.events.finish()
+
+    async def shutdown(self) -> None:
+        await self.stop_runs()
         for rt in self.sessions.values():
             if rt.activity:
                 rt.activity.close()

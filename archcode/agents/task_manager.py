@@ -157,6 +157,24 @@ class TaskManager:
         self._notify_queue: asyncio.Queue[str] = asyncio.Queue()
         self._async_tasks: dict[str, asyncio.Task[None]] = {}
 
+    @property
+    def active(self) -> bool:
+        return any(not task.done() for task in self._async_tasks.values())
+
+    async def cancel_and_wait(self) -> None:
+        while self._async_tasks:
+            tasks = tuple(self._async_tasks.values())
+            for task in tasks:
+                if not task.done() and not task.cancelling():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.sleep(0)
+
+    async def reset_session(self) -> None:
+        await self.cancel_and_wait()
+        self.drain_notifications()
+        self._tasks.clear()
+
     async def observe_foreground(self, runner, task: str, name: str, role: str):
         if not self.activity:
             return await runner.run_to_completion(task)
@@ -206,6 +224,8 @@ class TaskManager:
             if done.cancelled() and bg.end_time is None:
                 bg.status, bg.result = "cancelled", "Task was cancelled"
                 bg.end_time = time.monotonic()
+                bg.agent = None
+                bg.cancel = None
                 self._async_tasks.pop(task_id, None)
                 if bg.activity:
                     bg.activity.finish(bg)
@@ -240,6 +260,8 @@ class TaskManager:
                 if not bg.progress.input_tokens and not bg.progress.output_tokens:
                     bg.progress.input_tokens = int(getattr(bg.agent, "total_input_tokens", 0) or 0)
                     bg.progress.output_tokens = int(getattr(bg.agent, "total_output_tokens", 0) or 0)
+                bg.agent = None
+                bg.cancel = None
                 self._async_tasks.pop(task_id, None)
                 if bg.status == "completed":
                     log.info(
@@ -286,7 +308,7 @@ class TaskManager:
         if bg is None or bg.status != "running":
             return False
         async_task = self._async_tasks.get(task_id)
-        if async_task is not None and not async_task.done():
+        if async_task is not None and not async_task.done() and not async_task.cancelling():
             log.info("bg task cancel requested: id=%s", task_id)
             async_task.cancel()
             return True

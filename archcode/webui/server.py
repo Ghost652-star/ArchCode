@@ -19,6 +19,7 @@ import re
 import sys
 import time
 import uuid
+from contextlib import aclosing
 from dataclasses import asdict
 from pathlib import Path, PurePosixPath
 
@@ -376,11 +377,9 @@ async def api_delete_session(session_id: str, workspace: str | None = None):
     ws = rt.workspace if rt else _workspace_or_error(workspace)
     effective_id = rt.session_id if rt is not None else session_id
     if rt is not None:
-        if rt.running:
-            raise HTTPException(409, "cannot delete the running session")
+        if rt.busy:
+            raise HTTPException(409, "请先等待会话中的任务结束")
         if rt.activity:
-            if any(t["status"] == "running" for t in rt.activity.tasks()):
-                raise HTTPException(409, "请先停止运行中的子智能体")
             rt.activity.close()
         if rt.session is not None:
             rt.session.close()  # 先关句柄,Windows 下不关无法删除
@@ -440,6 +439,27 @@ def _refresh_model(rt):
     rt.agent._client = create_client(rt.workspace.resolve_provider())
 
 
+def _materialize_session(rt: SessionRuntime) -> None:
+    if rt.session is not None:
+        return
+    rt.materialize()
+    _registry().materialize(rt)
+    rt.bind_activity()
+    if rt.session is not None:
+        # 草稿期间的会话级选择/权限模式落进 .meta(材料化后不丢)
+        meta = rt.session.meta
+        changed = False
+        if rt.model_choice is not None:
+            meta.choice_provider, meta.choice_model = rt.model_choice
+            changed = True
+        checker = getattr(rt.agent, "_permission_checker", None)
+        if checker is not None and checker.mode.value != "default":
+            meta.permission_mode = checker.mode.value
+            changed = True
+        if changed:
+            meta.save(rt.session.path.with_suffix(".meta"))
+
+
 async def _run_session_message(rt: SessionRuntime, text: str, references=()) -> None:
     """会话运行任务:事件进通道,浏览器断开不影响;结束自行收尾。
 
@@ -454,26 +474,6 @@ async def _run_session_message(rt: SessionRuntime, text: str, references=()) -> 
     async with rt.lock:
         assert rt.events is not None
         try:
-            was_draft = rt.session is None
-            rt.materialize()
-            _registry().materialize(rt)
-            rt.bind_activity()
-            if was_draft and rt.session is not None:
-                # 草稿期间的会话级选择/权限模式落进 .meta(材料化后不丢)
-                meta = rt.session.meta
-                changed = False
-                if rt.model_choice is not None:
-                    meta.choice_provider, meta.choice_model = rt.model_choice
-                    changed = True
-                checker = getattr(rt.agent, "_permission_checker", None)
-                if checker is not None and checker.mode.value != "default":
-                    meta.permission_mode = checker.mode.value
-                    changed = True
-                if changed:
-                    meta.save(rt.session.path.with_suffix(".meta"))
-            if was_draft:
-                # 草稿键已换正式 id:广播给订阅方同步换 id,后续 state/history 按新 id 才能找到
-                rt.events.publish({"type": "session_renamed", "session_id": rt.session_id})
             cur = text
             while True:
                 # 会话级模型选择:每条消息开头对齐(空闲切换已在端点即时生效;
@@ -515,24 +515,50 @@ async def _run_session_message(rt: SessionRuntime, text: str, references=()) -> 
                 turn_usage = {
                     "input": 0, "output": 0, "cache_read": 0, "cache_creation": 0, "rounds": 0,
                 }
+                turn_failed = False
                 try:
-                    async for event in rt.agent.run(cur, rt.conversation):
-                        if isinstance(event, UsageEvent):
-                            rt.record_usage(event)
-                            turn_usage["input"] += int(event.input_tokens)
-                            turn_usage["output"] += int(event.output_tokens)
-                            turn_usage["cache_read"] += int(event.cache_read)
-                            turn_usage["cache_creation"] += int(event.cache_creation)
-                            turn_usage["rounds"] += 1
-                        if rt.observations:
-                            try:
-                                rt.observations.event(event)
-                            except Exception:
-                                log.warning("Failed to record activity", exc_info=True)
-                        payload = serialize_event(event, rt.events)
-                        if isinstance(event, ToolResultEvent) and event.tool_name == "TodoWrite":
-                            payload["todos"] = rt.todo_snapshot()
-                        rt.events.publish(payload)
+                    async with aclosing(rt.agent.run(cur, rt.conversation)) as events:
+                        async for event in events:
+                            if isinstance(event, UsageEvent):
+                                rt.record_usage(event)
+                                turn_usage["input"] += int(event.input_tokens)
+                                turn_usage["output"] += int(event.output_tokens)
+                                turn_usage["cache_read"] += int(event.cache_read)
+                                turn_usage["cache_creation"] += int(event.cache_creation)
+                                turn_usage["rounds"] += 1
+                            if rt.observations:
+                                try:
+                                    rt.observations.event(event)
+                                except Exception:
+                                    log.warning("Failed to record activity", exc_info=True)
+                            payload = serialize_event(event, rt.events)
+                            event_type = payload["type"]
+                            if event_type == "error":
+                                turn_failed = True
+                            if event_type == "text":
+                                if not channel.text_parts:
+                                    channel.text_anchor = _last_assistant(rt.conversation)
+                                channel.text_parts.append(payload["text"])
+                            if (
+                                event_type in {"tool_use", "turn_complete", "loop_complete"}
+                                or (event_type == "retry" and payload["reason"] == "max_tokens continuation")
+                            ):
+                                channel.text_parts.clear()
+                                channel.text_anchor = None
+                            if event_type == "tool_use":
+                                channel.active_tool_ids.add(payload["tool_id"])
+                            elif event_type == "tool_result":
+                                channel.active_tool_ids.discard(payload["tool_id"])
+                                channel.tool_results[payload["tool_id"]] = {
+                                    "tool_use_id": payload["tool_id"],
+                                    "content": payload["output"],
+                                    "is_error": payload["is_error"],
+                                }
+                            elif event_type in {"turn_complete", "loop_complete"}:
+                                channel.tool_results.clear()
+                            if isinstance(event, ToolResultEvent) and event.tool_name == "TodoWrite":
+                                payload["todos"] = rt.todo_snapshot()
+                            rt.events.publish(payload)
                     if turn_usage["rounds"] > 0:
                         total = sum(
                             turn_usage[k]
@@ -547,6 +573,12 @@ async def _run_session_message(rt: SessionRuntime, text: str, references=()) -> 
                         rt.events.publish(
                             {"type": "notice", "text": f"本轮出错，队列剩余 {dropped} 条已放弃"}
                         )
+                    break
+                if turn_failed:
+                    if rt.pending:
+                        rt.events.publish({
+                            "type": "notice", "text": f"本轮出错，队列剩余 {len(rt.pending)} 条已放弃",
+                        })
                     break
                 if rt.agent._abort_event.is_set():
                     # 用户按停止 = 整批停:清空剩余队列并告知
@@ -584,6 +616,8 @@ async def api_chat(body: dict):
     """启动一次对话运行(立即返回);运行中再发=入队(FIFO,批尾逐条执行)。"""
     assert STATE is not None
     reg = _registry()
+    if reg.writes_frozen:
+        raise HTTPException(409, "数据目录正在迁移或即将重启")
     sid = str((body or {}).get("session_id", "")).strip()
     text = str((body or {}).get("text", "")).strip()
     if not text:
@@ -592,6 +626,8 @@ async def api_chat(body: dict):
     if rt is None:
         raise HTTPException(404, f"会话未打开: {sid}")
     message_id = str(body.get("client_message_id") or "").strip()
+    if len(message_id) > 128:
+        raise HTTPException(400, "client_message_id is too long")
     if message_id and message_id in rt.accepted_messages:
         return {**rt.accepted_messages[message_id], "duplicate": True, "session_id": rt.session_id}
     if getattr(rt.agent._client, "_client", True) is None:
@@ -605,29 +641,39 @@ async def api_chat(body: dict):
             raise HTTPException(400, "引用文件必须位于当前工作区并出现在消息中")
         if path not in references:
             references.append(path)
-    if rt.running:
-        if len(rt.pending) >= 10:
-            raise HTTPException(429, "队列已满(10 条),等当前任务完成后再发")
-        rt.pending.append(text)
-        rt.pending_refs.append(references)
-        rt.events.publish({"type": "queued", "position": len(rt.pending), "text": text[:80]})
-    else:
-        if reg.running_count() >= reg.max_concurrent_runs:
-            raise HTTPException(429, f"并发运行已达上限({reg.max_concurrent_runs})")
-        # 在调度后台任务前固定批次与历史边界，允许响应后立即订阅。
-        if rt.events is None or rt.events.done:
-            rt.events = EventChannel()
-        rt.events.base_history = api_history(sid)
-        rt.agent._abort_event.clear()
-        rt.run_task = asyncio.create_task(_run_session_message(rt, text, references), name=f"run-{sid}")
+    running = rt.running
+    if running and len(rt.pending) >= 10:
+        raise HTTPException(429, "队列已满(10 条),等当前任务完成后再发")
+    if not running and reg.running_count() >= reg.max_concurrent_runs:
+        raise HTTPException(429, f"并发运行已达上限({reg.max_concurrent_runs})")
+
+    was_draft = rt.session is None
+    _materialize_session(rt)
+    if rt.events is None or rt.events.done:
+        rt.events = EventChannel()
+    position = len(rt.pending) + 1 if running else 0
     result = {
         "ok": True, "session_id": rt.session_id, "run_id": rt.events.run_id,
-        "queued": bool(rt.pending), "position": len(rt.pending),
+        "queued": running, "position": position,
     }
     if message_id:
-        if len(rt.accepted_messages) >= 64:
-            rt.accepted_messages.pop(next(iter(rt.accepted_messages)))
+        record = getattr(rt.session, "record_acceptance", None)
+        if record is not None:
+            record(message_id, result)
         rt.accepted_messages[message_id] = result
+
+    if running:
+        rt.pending.append(text)
+        rt.pending_refs.append(references)
+        rt.events.publish({"type": "queued", "position": position, "text": text[:80]})
+    else:
+        rt.events.base_history = api_history(rt.session_id)
+        if was_draft:
+            rt.events.publish({"type": "session_renamed", "session_id": rt.session_id})
+        rt.agent._abort_event.clear()
+        rt.run_task = asyncio.create_task(
+            _run_session_message(rt, text, references), name=f"run-{rt.session_id}"
+        )
     return result
 
 
@@ -772,17 +818,33 @@ async def api_abort(body: dict):
     return {"ok": True}
 
 
+def _last_assistant(conversation):
+    return next((m for m in reversed(conversation.history) if m.role == "assistant"), None)
+
+
 @app.get("/api/sessions/{session_id}/view")
 async def api_session_view(session_id: str):
     """在同一事件循环切片内读取基线；正在运行时由 SSE 补齐整个批次。"""
     rt = _session_or_error(session_id)
     channel = rt.events if rt.running else None
+    replay = channel is not None and channel.can_replay(-1)
+    history = channel.base_history if replay else api_history(session_id)
+    if channel and not replay:
+        if channel.tool_results:
+            history.append({
+                "role": "user", "tool_results": list(channel.tool_results.values()),
+            })
+        if channel.text_parts and channel.text_anchor is _last_assistant(rt.conversation):
+            history.append({
+                "role": "assistant", "content": "".join(channel.text_parts), "running": True,
+            })
     return {
         "session_id": rt.session_id,
         "running": rt.running,
         "run_id": channel.run_id if channel else None,
-        "history": channel.base_history if channel else api_history(session_id),
-        "after": -1,
+        "history": history,
+        "after": channel.last_seq if channel and not replay else -1,
+        "active_tool_ids": list(channel.active_tool_ids) if channel and not replay else [],
         "permissions": list(channel.permissions.values()) if channel else [],
         "queued_count": len(rt.pending),
     }
@@ -808,6 +870,11 @@ def api_history(session_id: str):
     out = []
     for m in rt.conversation.history:
         if m.role == "user" and m.content.startswith(internal_prefixes):
+            if m.content.startswith("<会话恢复材料>"):
+                out.append({
+                    "role": "notice",
+                    "content": "之前的工具执行结果未知。请核对文件和命令的实际状态，再决定是否重试。",
+                })
             continue
         if m.role == "assistant" and m.content.strip() in internal_assistant:
             continue
@@ -833,7 +900,12 @@ def api_context(session_id: str):
     provider = rt.workspace.resolve_provider()
     if rt.model_choice:
         provider = next((p for p in rt.workspace.providers if p.name == rt.model_choice[0]), provider)
-    window = int(getattr(provider, "context_window", 0) or 0) or 131072
+    window = (
+        getattr(getattr(rt.agent, "_client", None), "context_window", 0)
+        or getattr(provider, "context_window", 0)
+        or 131072
+    )
+    auto_threshold = getattr(rt.agent, "auto_compact_threshold", None)
     percent = min(1.0, total / window) if window > 0 else 0.0
 
     def _est(text: str | None) -> int:
@@ -880,6 +952,7 @@ def api_context(session_id: str):
         "total_tokens": total,
         "percent": percent,
         "window": window,
+        "auto_compact_at": auto_threshold(window) if auto_threshold else None,
         "estimated": True,
         "breakdown": {
             "messages": messages,
@@ -1314,7 +1387,7 @@ def _reload_configurable(sessions) -> dict:
     对每个会话的 agent 重挂三个可热部件:skill loader 重扫、agent loader
     重扫 + 双 catalog 刷新、HookEngine 按各工作区 config 重建。引用替换
     原子,运行中的会话下一轮生效;catalog 内容未变时不产生字节变化。
-    MCP/providers 不在此列(重启生效)。
+    MCP 需要重启。模型设置由保存端点更新，运行中的会话在下一条消息生效。
     """
     from archcode.hooks.engine import HookEngine
 

@@ -351,10 +351,10 @@ class ArchCodeApp(App):
 
             manager = MCPManager()
             manager.load_configs(configs)
+            self._mcp_manager = manager
             errors, successes = await manager.register_all_tools(
                 self._agent._tool_registry
             )
-            self._mcp_manager = manager
 
             for name, count in successes:
                 self._show_system(
@@ -370,8 +370,24 @@ class ArchCodeApp(App):
             # 兜底:任何 init 异常都打到聊天,避免静默失败导致工具永不注册
             self._show_system(f"[MCP] ✗ init crashed: {type(e).__name__}: {e}")
 
+    async def _stop_background_work(self, *, reset_session: bool = False) -> None:
+        stop = getattr(self._agent, "stop_background_work", None)
+        if stop is not None:
+            await stop(reset_session=reset_session)
+
     async def on_unmount(self) -> None:
         """App 退出:关 MCP manager。"""
+        if self._agent_task is not None and not self._agent_task.done():
+            self._agent_task.cancel()
+            await asyncio.gather(self._agent_task, return_exceptions=True)
+        init = getattr(self, "_mcp_init_task", None)
+        if init is not None and not init.done():
+            init.cancel()
+            await asyncio.gather(init, return_exceptions=True)
+        await self._stop_background_work()
+        worktree = getattr(self._agent, "_worktree_manager", None)
+        if worktree is not None:
+            await worktree.shutdown_cleanup_task()
         self._fire_session_hook("session_end", "exit")
         if self._session is not None:
             log.info("session ended: %s", self._session.id)
@@ -832,6 +848,7 @@ class ArchCodeApp(App):
         """CommandUI implementation: preserve old session and switch atomically."""
         # 0.4 对齐:Agent 实例存活、active_skills 字典不会自动清——必须显式清,
         # 否则新对话会被 refresh 用旧 SOP 重钉污染(钉住消息不落盘,极难排查)
+        await self._stop_background_work(reset_session=True)
         self._agent.clear_active_skills()
         if self._session_manager is None:
             self._conversation.clear()
@@ -863,6 +880,7 @@ class ArchCodeApp(App):
         if restored is None:
             self._show_system(f"未找到或无法恢复会话：{session_id}")
             return
+        await self._stop_background_work(reset_session=True)
         old_session = self._session
         self._session = restored.session
         self._conversation = restored.conversation
@@ -941,6 +959,9 @@ class ArchCodeApp(App):
         if compression is None or not compression.enabled:
             self._show_system("压缩未启用,无法执行 /compact。")
             return
+        bind = getattr(self._agent, "bind_tool_result_session", None)
+        if bind is not None:
+            bind(self._conversation.session_id)
         session_dir = getattr(self._agent, "_session_dir", None)
         if session_dir is None:
             self._show_system("session_dir 未初始化,无法执行 /compact。")
@@ -1011,6 +1032,7 @@ class ArchCodeApp(App):
         self._streaming = True
         self._thinking_widget = None  # 初始化（首次 StreamText 时创建）
 
+        events = self._agent.run(text, self._conversation)
         try:
             self._thinking_start = time.monotonic()
             self._thinking_verb = random.choice(THINKING_VERBS)
@@ -1025,7 +1047,7 @@ class ArchCodeApp(App):
             self._spinner_timer = self.set_interval(
                 0.08, self._tick_spinner, name="spinner"
             )
-            async for event in self._agent.run(text, self._conversation):
+            async for event in events:
                 if isinstance(event, StreamText):
                     # 第一次流式文字：结算 thinking 显示过去式 + 耗时
                     if self._thinking_widget is not None:
@@ -1157,6 +1179,7 @@ class ArchCodeApp(App):
         except Exception as e:
             self._show_error(f"Error: {e}")
         finally:
+            await events.aclose()
             self._streaming = False
             self._response_widget = None
             self._response_buffer = []

@@ -226,7 +226,7 @@ def _parse_hooks(raw) -> list[dict]:
     return [dict(h) for h in raw if isinstance(h, dict)]
 
 
-def _load_file(path: Path) -> AppConfig:
+def _load_file(path: Path, *, compression_fields: dict | None = None) -> AppConfig:
     try:
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
     except yaml.YAMLError as e:
@@ -237,7 +237,13 @@ def _load_file(path: Path) -> AppConfig:
 
     providers = [_parse_provider(p) for p in (raw.get("providers") or [])]
     mcp_servers = [_parse_mcp_server(s) for s in raw.get("mcp_servers", [])]
-    compression = _parse_compression(raw.get("compression", {}))
+    compression_raw = raw.get("compression") or {}
+    if not isinstance(compression_raw, dict):
+        raise ConfigError(f"compression must be a mapping: {path}")
+    if compression_fields is not None:
+        compression_fields.update(compression_raw)
+        compression_raw = compression_fields
+    compression = _parse_compression(compression_raw)
     hooks = _parse_hooks(raw.get("hooks") or [])
     wt_raw = raw.get("worktree") or {}
     worktree = WorktreeConfig(
@@ -340,10 +346,11 @@ def load_config(
     ]
 
     merged: AppConfig | None = None
+    compression_fields: dict = {}
     for candidate, layer_name in candidates:
         if not candidate.exists():
             continue
-        layer = _load_file(candidate)
+        layer = _load_file(candidate, compression_fields=compression_fields)
         # 标记来源层(定位诊断用,hooks-design §1.3)
         tagged_hooks: list[dict] = []
         for h in layer.hooks:
@@ -360,8 +367,7 @@ def load_config(
                 merged.system_prompt = layer.system_prompt
             if layer.mcp_servers:
                 merged.mcp_servers = layer.mcp_servers
-            if layer.compression:
-                merged.compression = layer.compression
+            merged.compression = layer.compression
             if layer.worktree != WorktreeConfig():
                 merged.worktree = layer.worktree
             if layer.teams != TeamsConfig():

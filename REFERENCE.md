@@ -308,7 +308,9 @@ mcp_servers:
 
 ### 上下文压缩配置
 
-所有阈值都有默认值，可按需覆盖：
+压缩配置按应用、项目、本地三个层级逐字段覆盖。省略字段或使用空块时继承下层设置，显式 `enabled: false` 会保留。默认值只用于未配置的字段。
+
+自动压缩阈值使用模型窗口减去 `summary_output_reserve` 和 `auto_safety_margin`，最低为窗口的一半。`/compact` 和超窗后的强制压缩跳过门槛检查。`manual_safety_margin` 仍可从旧配置读取，目前没有手动触发门槛。
 
 ```yaml
 compression:
@@ -316,6 +318,8 @@ compression:
   single_char_limit: 50000 # Layer 1: 单条 tool_result 落盘阈值（字符）
   aggregate_char_limit: 200000  # Layer 1: 单消息内聚合阈值
   preview_chars: 2000      # 落盘后 preview 长度
+  summary_output_reserve: 20000 # 自动压缩计算中的摘要预留
+  auto_safety_margin: 13000    # 自动压缩计算中的安全余量
   keep_recent_turns: 10    # Layer 2: 保留最近 N 轮原文
   max_summary_failures: 3  # auto_compact 熔断阈值
   # 摘要可走独立 provider（默认关闭，走主对话 client）
@@ -347,7 +351,7 @@ compression:
 ├─ teams/                         # Agent Teams 状态（邮箱 / 共享任务列表 / 注册表）
 ├─ worktrees/                     # worktree 任务隔离副本（临时副本后台自动清理）
 ├─ sessions/                      # 当前项目的会话 JSONL
-├─ session/tool-results/          # 上下文压缩时的临时工具结果
+├─ session/tool-results/          # 按会话和子 Agent 隔离的工具结果
 ├─ plans/                         # 当前项目的计划文件
 ├─ debug.log                      # 日志（追加模式）
 └─ memory/                        # 项目级长期记忆
@@ -361,6 +365,14 @@ uv run archcode -w F:/myproject
 ```
 
 不指定 `-w` 时，默认用当前目录（`os.getcwd()`）。
+
+## 会话与任务恢复
+
+- 新工具结果使用会话专属目录。历史中已有的工具结果引用仍可读取，压缩只清理当前会话拥有且未被活动 Fork 引用的结果。
+- Web 会随会话保存带消息 ID 的受理回执。重连或重启后重发相同 ID 会返回原回执。工具执行被中断时，恢复材料会标明结果未知，核对文件与命令的实际状态后再决定是否重跑。
+- SSE 按运行 ID 和事件序号接续。事件离开回放窗口后，界面读取当前会话快照，再继续接收事件。子 Agent 历史保留任务摘要、工具步骤与结果预览，重启前未结束的任务标记为中断。
+- 桌面迁移只在主会话、后台子任务和记忆写入都已收尾时开始。复制和校验期间暂停写入，迁移成功后重启以启用新目录。迁移失败时恢复写入。
+- Web 保存模型设置后更新空闲会话，运行中的会话从下一条消息开始采用新配置。重新加载命令仍用于 Skills、子 Agent 和 Hooks。MCP 配置需要重启。
 
 ## 测试
 

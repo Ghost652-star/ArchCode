@@ -10,9 +10,11 @@ export default function ContextMeter({ context, onOpen }: {
   const ratio = Math.max(0, context.percent)
   const pct = Math.round(ratio * 100) + '%'
   const summary = '上下文估算 ' + fmtTokens(context.total_tokens) + ' / ' + fmtTokens(context.window)
+  const threshold = context.auto_compact_at
+  const detail = threshold ? summary + ' · 自动压缩阈值 ' + fmtTokens(threshold) : summary
   return (
-    <button type="button" className={styles.chip} title={summary + ' · 查看详情'}
-      aria-label={summary + '，' + pct + '，查看上下文'} onClick={onOpen}>
+    <button type="button" className={styles.chip} title={detail + ' · 查看详情'}
+      aria-label={detail + '，' + pct + '，查看上下文'} onClick={onOpen}>
       <svg width={16} height={16} viewBox="0 0 16 16" aria-hidden>
         <circle cx="8" cy="8" r="6" fill="none" stroke="var(--ac-border-l2)" strokeWidth="2" />
         <circle cx="8" cy="8" r="6" fill="none" pathLength={1} strokeWidth="2"

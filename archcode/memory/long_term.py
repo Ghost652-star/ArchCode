@@ -161,12 +161,19 @@ class MemoryManager:
             self._rebuild_catalog(scope)
             return len(entries)
 
+    def _scope_version(self, scope: MemoryScope) -> tuple[tuple[str, str], ...]:
+        return tuple(sorted(
+            (entry.relative_path, self._read_text(entry.path))
+            for entry in self._scan_headers(self._scope_dir(scope), scope)
+        ))
+
     async def extract(self, client: Any, conversation: ConversationManager) -> None:
         """后台提取当前已完成任务；LLM 只能返回提案，不能直接操作文件系统。"""
         snapshot = self._task_snapshot(conversation)
         if not snapshot:
             return
         context = self.load_context()
+        versions = {scope: self._scope_version(scope) for scope in ("user", "project")}
         prompt = self._build_extraction_prompt(context.content, snapshot)
         extract_conversation = ConversationManager()
         extract_conversation.add_user(prompt)
@@ -182,16 +189,28 @@ class MemoryManager:
             return
         operations = self._parse_operations(text)
         if operations:
-            await self.apply_operations(operations)
+            await self.apply_operations(operations, expected_versions=versions)
 
-    async def apply_operations(self, operations: list[dict[str, Any]]) -> None:
+    async def apply_operations(
+        self,
+        operations: list[dict[str, Any]],
+        *,
+        expected_versions: dict | None = None,
+    ) -> None:
         """验证提案后写入对应 scope；一次批处理结束后才重建索引。"""
         changed_scopes: set[MemoryScope] = set()
         async with self._write_lock:
+            # No await between checking scope contents and applying this batch.
+            stale = {
+                scope for scope, version in (expected_versions or {}).items()
+                if self._scope_version(scope) != version
+            }
             for operation in operations:
                 scope = operation.get("scope")
                 action = operation.get("op")
                 if scope not in {"user", "project"} or action not in {"create", "update", "delete"}:
+                    continue
+                if scope in stale:
                     continue
                 if action == "create":
                     if self._create(scope, operation):

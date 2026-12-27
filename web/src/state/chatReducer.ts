@@ -37,9 +37,17 @@ export function historyToItems(history: Array<Record<string, unknown>>): Item[] 
       })
       continue
     }
+    if (role === 'notice' && content) restored.push({ kind: 'notice', text: content })
     if (role === 'user' && content) restored.push({ kind: 'user', text: content, ts })
-    if (role === 'assistant' && content)
-      restored.push({ kind: 'assistant', text: content, running: false })
+    if (role === 'assistant' && content) {
+      const previous = restored[restored.length - 1]
+      if (previous?.kind === 'assistant' && !uses.length) {
+        previous.text += content
+        previous.running = Boolean(m.running)
+      } else {
+        restored.push({ kind: 'assistant', text: content, running: Boolean(m.running) })
+      }
+    }
   }
   return restored
 }
@@ -187,6 +195,7 @@ export function appendEvent(list: Item[], event: WireEvent, runStart: number) {
       break
     }
     case 'retry': {
+      if (event.reason === 'max_tokens continuation') break
       const wait = Number(event['wait'] ?? 0)
       list.push({
         kind: 'notice',

@@ -1,12 +1,23 @@
-import json, os, tempfile, subprocess, urllib.request, urllib.error, http.cookiejar
+import json, os, sys, tempfile, subprocess, urllib.request, urllib.error, http.cookiejar
 from pathlib import Path
+from urllib.parse import urlencode
 
 with tempfile.TemporaryDirectory(prefix="ArchCode 测试 ") as tmp:
     data = Path(tmp)/"data"
     data.mkdir()
-    proc = subprocess.Popen([Path(__file__).parent.resolve()/"out/backend/backend.exe"],
-        cwd=data, env=dict(os.environ,OPENAI_API_KEY="", ARCHCODE_RUNTIME="desktop", ARCHCODE_DATA_DIR=str(data)),
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    desktop_dir = Path(__file__).parent.resolve()
+    backend = (
+        [sys.executable, str(desktop_dir / "backend.py")]
+        if "--source" in sys.argv[1:] else [desktop_dir / "out/backend/backend.exe"]
+    )
+    def start_backend():
+        return subprocess.Popen(
+            backend, cwd=data,
+            env=dict(os.environ, OPENAI_API_KEY="", ARCHCODE_RUNTIME="desktop", ARCHCODE_DATA_DIR=str(data)),
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+
+    proc = start_backend()
     try:
         url = proc.stdout.readline().decode().strip()
         assert url.startswith("http://127.0.0.1:")
@@ -72,6 +83,7 @@ with tempfile.TemporaryDirectory(prefix="ArchCode 测试 ") as tmp:
                     view = json.load(response)
                 if not view["running"]:
                     assert "LOCAL_SUCCESS" in json.dumps(view["history"])
+                    saved_session_id = view["session_id"]
                     break
                 time.sleep(.1)
             else:
@@ -86,8 +98,6 @@ with tempfile.TemporaryDirectory(prefix="ArchCode 测试 ") as tmp:
         dest.mkdir()
         marker=project/".archcode"/"marker"
         marker.write_text("test")
-        assert post("/api/desktop/storage",{"action":"move","key":str(project),"target":str(dest)})["restart"]
-        assert marker.read_bytes()==(dest/"marker").read_bytes()
         post("/api/desktop/state",{"ac-theme":"dark"})
         assert json.load(client.open(base+"/api/desktop/state"))["ac-theme"]=="dark"
         import concurrent.futures
@@ -97,7 +107,29 @@ with tempfile.TemporaryDirectory(prefix="ArchCode 测试 ") as tmp:
             proc.stdin.write((json.dumps(str(project))+"\n").encode())
             proc.stdin.flush()
             assert reply.result()["path"]==str(project)
+        assert post("/api/desktop/storage", {"action":"move","key":str(project),"target":str(dest)})["restart"]
+        assert marker.read_bytes() == (dest/"marker").read_bytes()
+        try:
+            post("/api/chat", dict(session_id=session["session_id"], text="after migration"))
+            raise AssertionError("Writes must wait for restart")
+        except urllib.error.HTTPError as e:
+            assert e.code == 409
     finally:
         proc.stdin.close()
         assert proc.wait(timeout=20)==0
+    proc = start_backend()
+    try:
+        url = proc.stdout.readline().decode().strip()
+        assert url.startswith("http://127.0.0.1:")
+        base = url.split("/start/")[0]
+        client = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+        client.open(url, timeout=10).close()
+        query = urlencode({"workspace": str(project)})
+        restored = post(f"/api/sessions/{saved_session_id}/resume?{query}", {})
+        assert restored["session_id"] == saved_session_id
+        with client.open(f"{base}/api/sessions/{saved_session_id}/view", timeout=10) as response:
+            assert "LOCAL_SUCCESS" in json.dumps(json.load(response)["history"])
+    finally:
+        proc.stdin.close()
+        assert proc.wait(timeout=20) == 0
 print("Desktop backend smoke passed")

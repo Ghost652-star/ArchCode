@@ -10,7 +10,7 @@ import threading
 
 
 def main():
-    from archcode.webui.server import create_web_server
+    from archcode.webui.server import create_web_server, _registry
     from starlette.responses import JSONResponse
     logging.basicConfig(level=logging.WARNING)
     import uvicorn
@@ -35,10 +35,11 @@ def main():
     ticket = secrets.token_hex(32)
 
     pending = None
+    active_writes = 0
     state = root / "ui-state.json"
 
     async def guarded(scope, receive, send):
-        nonlocal ticket, pending
+        nonlocal ticket, pending, active_writes
         if scope["type"] == "http":
             req = Request(scope, receive)
             if req.headers.get("host") != host or req.headers.get("origin", "http://"+host) != "http://"+host:
@@ -60,8 +61,14 @@ def main():
                 return await JSONResponse(dict(ok=bool(path), path=path))(scope,receive,send)
             if req.url.path == "/api/desktop/storage" and req.method == "POST":
                 from storage import handle
-                response = await handle(root, await req.json())
+                body = await req.json()
+                response = await handle(root, body, active_writes=lambda: active_writes)
                 return await response(scope,receive,send)
+            mutating = req.method not in ("GET", "HEAD", "OPTIONS")
+            if mutating and _registry().writes_frozen:
+                return await JSONResponse(
+                    {"detail": "数据目录正在迁移或即将重启"}, 409,
+                )(scope, receive, send)
             if req.url.path == "/api/desktop/state":
                 if req.method == "POST":
                     body = await req.body()
@@ -74,6 +81,12 @@ def main():
                     temp.write_bytes(body)
                     temp.replace(state)
                 return await Response(state.read_bytes() if state.exists() else b"{}",media_type="application/json")(scope,receive,send)
+            if mutating:
+                active_writes += 1
+                try:
+                    return await app(scope, receive, send)
+                finally:
+                    active_writes -= 1
         await app(scope, receive, send)
 
     server = uvicorn.Server(uvicorn.Config(guarded, access_log=False, log_level="warning"))
@@ -81,11 +94,17 @@ def main():
         if pending and not pending.done():
             pending.set_result(path)
 
+    async def stop_on_parent_exit():
+        try:
+            await _registry().stop_runs()
+        finally:
+            server.should_exit = True
+
     def watch_parent(loop):
         for line in sys.stdin.buffer:
             loop.call_soon_threadsafe(complete, json.loads(line))
         loop.call_soon_threadsafe(complete,None)
-        server.should_exit = True
+        loop.call_soon_threadsafe(lambda: asyncio.create_task(stop_on_parent_exit()))
 
     async def run():
         threading.Thread(target=watch_parent, args=(asyncio.get_running_loop(),), daemon=True).start()

@@ -143,7 +143,7 @@ def _describe_record(record: dict[str, Any], remaining: int) -> str:
 def _build_recovery_messages(records: list[dict[str, Any]]) -> list[Message]:
     lines = [
         "<会话恢复材料>",
-        "以下记录出现在一次工具调用结果缺失之后，未经验证。",
+        "工具执行结果未知。请核对文件和命令的实际状态，再决定是否重试。",
     ]
     used = sum(len(line) + 1 for line in lines)
     for record in records:
@@ -266,6 +266,7 @@ class Session:
         self.path = path
         self._file = file
         self.meta = meta
+        self.accepted_messages: dict[str, dict] = {}
 
     def bind(self, conversation: ConversationManager) -> None:
         conversation.bind_session(self)
@@ -273,6 +274,15 @@ class Session:
     def _append_record(self, record: dict[str, Any]) -> None:
         payload = json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
         self._file.write(payload)
+
+    def record_acceptance(self, message_id: str, receipt: dict) -> None:
+        self._append_record({
+            "type": "message_accepted",
+            "client_message_id": message_id,
+            "receipt": receipt,
+        })
+        self._file.flush()
+        self.accepted_messages[message_id] = receipt
 
     def append_message(self, message: Message) -> None:
         for record in _records_from_message(message):
@@ -367,7 +377,9 @@ class SessionManager:
 
         warnings: list[str] = []
         records: list[dict[str, Any]] = []
-        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        raw_lines = raw.splitlines()
+        accepted_messages: dict[str, dict] = {}
         for index, line in enumerate(raw_lines, start=1):
             if not line.strip():
                 continue
@@ -378,6 +390,12 @@ class SessionManager:
             except (json.JSONDecodeError, ValueError) as exc:
                 position = "尾行" if index == len(raw_lines) else f"第 {index} 行"
                 warnings.append(f"会话 {position} 无法解析，已跳过：{exc}")
+                continue
+            if record["type"] == "message_accepted":
+                message_id = record.get("client_message_id")
+                receipt = record.get("receipt")
+                if isinstance(message_id, str) and isinstance(receipt, dict):
+                    accepted_messages[message_id] = receipt
                 continue
             records.append(record)
 
@@ -489,7 +507,11 @@ class SessionManager:
         conversation.history = history
         conversation.reset_usage_anchor()
         file = path.open("a", encoding="utf-8", newline="\n")
+        if raw and not raw.endswith("\n"):
+            file.write("\n")
+            file.flush()
         session = Session(session_id, path, file, meta)
+        session.accepted_messages = accepted_messages
         session.bind(conversation)
         return SessionRestore(session=session, conversation=conversation, warnings=warnings)
 
