@@ -121,7 +121,9 @@ with tempfile.TemporaryDirectory(prefix="ArchCode 测试 ") as tmp:
             proc.stdin.flush()
             assert reply.result()["path"]==str(project)
         wait_idle("before storage migration")
-        assert post("/api/desktop/storage", {"action":"move","key":str(project),"target":str(dest)})["restart"]
+        entries = post("/api/desktop/storage", {"action":"info"})["entries"]
+        proj_key = next(e["key"] for e in entries if Path(e["key"]).resolve() == project.resolve())
+        assert post("/api/desktop/storage", {"action":"move","key":proj_key,"target":str(dest)})["restart"]
         assert marker.read_bytes() == (dest/"marker").read_bytes()
         try:
             post("/api/chat", dict(session_id=session["session_id"], text="after migration"))
