@@ -1,4 +1,4 @@
-import json, os, sys, tempfile, subprocess, urllib.request, urllib.error, http.cookiejar
+import json, os, sys, time, tempfile, subprocess, urllib.request, urllib.error, http.cookiejar
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -36,6 +36,13 @@ with tempfile.TemporaryDirectory(prefix="ArchCode 测试 ") as tmp:
         def post(path, body, method="POST"):
             request = urllib.request.Request(base+path, json.dumps(body).encode(), {"Content-Type":"application/json"},method=method)
             return json.load(client.open(request,timeout=20))
+        def wait_idle(label):
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if post("/api/desktop/storage", {"action":"info"})["report"]["running"] == 0:
+                    return
+                time.sleep(.1)
+            raise AssertionError(f"Backend still busy: {label}")
         session=post("/api/sessions",{"workspace":str(project)})
         assert session["session_id"]
         info=post("/api/desktop/storage",{})
@@ -88,6 +95,8 @@ with tempfile.TemporaryDirectory(prefix="ArchCode 测试 ") as tmp:
                 time.sleep(.1)
             else:
                 raise AssertionError("Session did not finish before storage migration")
+            # Keep the mock server alive until background memory extraction finishes.
+            wait_idle("before mock shutdown")
             mock.shutdown()
             assert Mock.count >= 2 and Mock.same, Mock.count
 
@@ -107,6 +116,7 @@ with tempfile.TemporaryDirectory(prefix="ArchCode 测试 ") as tmp:
             proc.stdin.write((json.dumps(str(project))+"\n").encode())
             proc.stdin.flush()
             assert reply.result()["path"]==str(project)
+        wait_idle("before storage migration")
         assert post("/api/desktop/storage", {"action":"move","key":str(project),"target":str(dest)})["restart"]
         assert marker.read_bytes() == (dest/"marker").read_bytes()
         try:

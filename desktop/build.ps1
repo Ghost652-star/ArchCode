@@ -14,8 +14,15 @@ try {
     if ($LASTEXITCODE) { throw "PyInstaller install failed" }
 New-Item -Force -ItemType Directory desktop/out | Out-Null
 $env:PYINSTALLER_CONFIG_DIR="$PWD/desktop/out/cache"
-.venv/Scripts/python -m PyInstaller --noconfirm --paths . --distpath desktop/out --workpath desktop/out/build --specpath desktop/out --add-data "$PWD/web/dist;web/dist" --add-data "$PWD/archcode/agents/builtins;archcode/agents/builtins" --exclude-module pytest desktop/backend.py *> desktop/out/pack.log
-    if ($LASTEXITCODE) { throw "Backend build failed" }
+$pyiArgs = @(
+        '-m','PyInstaller','--noconfirm','--paths','.','--distpath','desktop/out',
+        '--workpath','desktop/out/build','--specpath','desktop/out',
+        '--add-data',"`"$PWD/web/dist;web/dist`"",
+        '--add-data',"`"$PWD/archcode/agents/builtins;archcode/agents/builtins`"",
+        '--exclude-module','pytest','desktop/backend.py'
+    )
+    $proc = Start-Process -FilePath ".venv/Scripts/python" -ArgumentList $pyiArgs -WorkingDirectory $PWD -NoNewWindow -Wait -PassThru -RedirectStandardOutput "desktop/out/pack.stdout.log" -RedirectStandardError "desktop/out/pack.log"
+    if ($proc.ExitCode) { Get-Content desktop/out/pack.log -Tail 40; throw "Backend build failed" }
     .venv/Scripts/python desktop/smoke.py
     if ($LASTEXITCODE) { throw "Backend verification failed" }
     & ./desktop/bundle.ps1 -Compiler $Compiler

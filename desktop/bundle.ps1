@@ -4,12 +4,12 @@ Push-Location $PSScriptRoot
 try {
     $files = Get-ChildItem out/backend -Recurse -Force
     if (!$files -or ($files | Where-Object Name -Match '^(\.archcode|config\.yaml|sessions|debug\.log|\.env)$')) {throw "Unexpected backend payload"}
-    $files | Sort-Object FullName -Descending | ForEach-Object {
+    $lines = @($files | Sort-Object FullName -Descending | ForEach-Object {
         $rel = $_.FullName.Substring("$PSScriptRoot\out\".Length)
         $op = if ($_.PSIsContainer) {"RMDir"} else {"Delete"}
         $op + ' "$INSTDIR\' + $rel + '"'
-    } | Set-Content out/remove.nsh -Encoding utf8BOM
-    Add-Content out/remove.nsh 'RMDir "$INSTDIR\backend"'
+    }) + @('RMDir "$INSTDIR\backend"')
+    [System.IO.File]::WriteAllLines("$PSScriptRoot\out\remove.nsh", [string[]]$lines, (New-Object System.Text.UTF8Encoding($true)))
     & $Compiler /V2 setup.nsi
     if ($LASTEXITCODE) { throw "NSIS failed" }
     $file = Get-Item out/ArchCode-0.3.4-windows-x64-setup.exe
