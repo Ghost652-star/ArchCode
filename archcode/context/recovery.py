@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import threading
 import time
 from dataclasses import dataclass
@@ -28,6 +29,16 @@ class FileReadRecord:
     path: str
     content: str
     timestamp: float
+    operation: str = ""
+    version: tuple[int, int] | None = None
+
+
+def _version(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+        return stat.st_mtime_ns, stat.st_size
+    except (ValueError, OSError):
+        return None
 
 
 @dataclass
@@ -58,6 +69,17 @@ class RecoveryState:
         self._skills: dict[str, SkillInvocationRecord] = {}
 
     # ── 写入 ────────────────────────────────────────────────────────
+
+    def track_file(self, path: Path, operation: str, output: str) -> None:
+        # Only cache text already returned by an authorized read.
+        key = str(path.absolute())
+        record = FileReadRecord(key, output[:15000] if operation == "ReadFile" else "",
+                                time.time(), operation, _version(path))
+        with self._lock:
+            self._files.pop(key, None)
+            self._files[key] = record
+            if len(self._files) > 32:
+                del self._files[next(iter(self._files))]
 
     def record_file_read(self, path: str, content: str) -> None:
         """记录一次文件读取。同 path 会覆盖。"""
@@ -153,6 +175,12 @@ def build_recovery_attachment(
             lines = ["## 最近读过的文件\n"]
             for record in files:
                 ts = _format_timestamp(record.timestamp)
+                if record.operation:
+                    changed = not record.version or _version(Path(record.path)) != record.version
+                    if changed or record.operation != "ReadFile":
+                        status = "已变化或不可用" if changed else "已修改"
+                        lines.append(f"### `{record.path}` ({record.operation} · {status}，请重新读取)")
+                        continue
                 snippet = record.content[: tokens_per_file * 3]  # 字符上限
                 if len(record.content) > len(snippet):
                     snippet += "\n... [truncated]"

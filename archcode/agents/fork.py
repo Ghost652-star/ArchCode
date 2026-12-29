@@ -76,5 +76,5 @@ def build_forked_messages(
                 )
 
     # 末尾追加任务指令(§5.4 第 3 件):硬约束 boilerplate + 具体任务
-    forked.add_user(f"{FORK_BOILERPLATE}\n\n你的任务：\n{task}")
+    forked.add_user(f"{FORK_BOILERPLATE}\n\n你的任务：\n{task}", source="delegated")
     return forked

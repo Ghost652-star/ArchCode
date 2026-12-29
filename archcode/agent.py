@@ -56,7 +56,7 @@ from archcode.context.manager import (
     apply_tool_result_budget,
     ensure_session_dir,
     make_persisted_preview,
-    persist_tool_result,
+    store_result,
 )
 from archcode.context.recovery import RecoveryState
 
@@ -1011,8 +1011,13 @@ class Agent:
             return
         category = getattr(tool_def, "category", "read")
         args = tc.arguments or {}
-        if category == "read" and isinstance(args.get("path"), str):
-            self._recovery_state.record_file_read(args["path"], result.output)
+        path = args.get("file_path") or args.get("path")
+        if isinstance(path, str) and path:
+            if tc.tool_name in ("ReadFile", "WriteFile", "EditFile"):
+                target = (self._work_dir or Path.cwd()) / path
+                self._recovery_state.track_file(target, tc.tool_name, result.output)
+            elif category == "read" and "path" in args:
+                self._recovery_state.record_file_read(path, result.output)
         recovery_kind = getattr(tool_def, "recovery_kind", None)
         recovery_key = getattr(tool_def, "recovery_key_arg", None)
         if recovery_kind == "skill" and isinstance(args.get(recovery_key or ""), str):
@@ -1057,24 +1062,18 @@ class Agent:
         """
         content = result.output
         if (
-            len(content) > SINGLE_RESULT_CHAR_LIMIT
+            len(content) > getattr(self._compression, "single_char_limit", SINGLE_RESULT_CHAR_LIMIT)
             and self._session_dir is not None
         ):
-            fp = persist_tool_result(tool_use_id, content, self._session_dir)
-            if fp is not None:
-                # 登记:Layer 1 Pass 1/2/3 见到此 id 直接跳过,不再动 preview
-                self._replacement_state.replacements[tool_use_id] = str(fp)
-                self._replacement_state.seen_ids.add(tool_use_id)
-                return ToolResult(
-                    output=make_persisted_preview(content, tool_use_id, fp),
-                    is_error=result.is_error,
-                )
-            # fp is None:文件已存在(并发/重放),用已知路径重生成稳定 preview
-            known_path = self._session_dir / f"{tool_use_id}.txt"
-            self._replacement_state.replacements[tool_use_id] = str(known_path)
+            preview_chars = getattr(self._compression, "preview_chars", 2000)
+            try:
+                fp = store_result(tool_use_id, content, self._session_dir)
+            except (ValueError, OSError):
+                return self._truncate_tool_result(result)
+            self._replacement_state.replacements[tool_use_id] = str(fp)
             self._replacement_state.seen_ids.add(tool_use_id)
             return ToolResult(
-                output=make_persisted_preview(content, tool_use_id, known_path),
+                output=make_persisted_preview(content, tool_use_id, fp, preview_chars=preview_chars),
                 is_error=result.is_error,
             )
         return self._truncate_tool_result(result)
@@ -1115,6 +1114,7 @@ class Agent:
             context_window,
             summary_output_reserve=config.summary_output_reserve,
             auto_safety_margin=config.auto_safety_margin,
+            output_tokens=self._max_output_tokens or getattr(self._client, "max_output_tokens", 0) or 0,
         )
 
     def bind_tool_result_session(self, session_id: str | None) -> None:

@@ -46,8 +46,8 @@ class ConversationManager:
     def get_messages(self) -> list[Message]:
         return list(self.history)
 
-    def add_user(self, content: str) -> None:
-        self._append_persisted(Message(role="user", content=content))
+    def add_user(self, content: str, *, source: str = "user") -> None:
+        self._append_persisted(Message(role="user", content=content, source=source))
 
     def add_assistant(
         self,
@@ -224,13 +224,14 @@ class ConversationManager:
         self.anchor_count = 0
 
     def persist_compact_checkpoint(
-        self, summary: str, keep_messages: list[Message]
+        self, summary: str, keep_messages: list[Message], recovery_snapshot: dict | None = None
     ) -> None:
         """将已成功压缩的会话事实写成恢复 checkpoint。"""
         if self._session is not None:
             self._session.append_checkpoint(
                 summary=summary,
                 keep_messages=keep_messages,
+                recovery_snapshot=recovery_snapshot,
             )
 
     def replace_history(self, new_messages: list[Message]) -> None:

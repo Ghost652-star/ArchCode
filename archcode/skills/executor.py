@@ -103,7 +103,7 @@ class SkillExecutor:
             return f"Error: skill '{manifest.name}' 声明的工具不存在: {exc}。激活已取消。"
 
         fork_conv = self._build_fork_context(manifest.context, parent_conv)
-        fork_conv.add_user(rendered)  # 渲染后的 SOP 作任务(对话末尾)
+        fork_conv.add_user(rendered, source="delegated")  # 渲染后的 SOP 作任务(对话末尾)
 
         from archcode.runtime import build_child_agent  # 延迟导入避免循环
         from archcode.agents.task_manager import SubAgentRunner

@@ -37,6 +37,8 @@ def _now_ms() -> int:
 def _message_to_data(message: Message) -> dict[str, Any]:
     return {
         "role": message.role,
+        "source": message.source,
+        "task_snapshot": message.task_snapshot,
         "content": message.content,
         "tool_uses": [
             {
@@ -61,6 +63,8 @@ def _message_to_data(message: Message) -> dict[str, Any]:
 def _message_from_data(data: dict[str, Any]) -> Message:
     return Message(
         role=str(data.get("role", "user")),
+        source=str(data.get("source", "internal")),
+        task_snapshot=data.get("task_snapshot") or {},
         content=str(data.get("content", "")),
         tool_uses=[
             ToolUseBlock(
@@ -116,6 +120,7 @@ def _records_from_message(message: Message) -> list[dict[str, Any]]:
     return [
         {
             "type": "user",
+            "source": message.source,
             "content": message.content,
             "ts": _now_ms(),
         }
@@ -399,27 +404,39 @@ class SessionManager:
                 continue
             records.append(record)
 
-        checkpoint_index = -1
-        for index, record in enumerate(records):
-            if record.get("type") == "compact_checkpoint":
-                checkpoint_index = index
-
         history: list[Message] = []
         events = records
-        if checkpoint_index >= 0:
-            checkpoint = records[checkpoint_index]
-            history.append(
-                Message(
-                    role="user",
-                    content="[摘要]\n" + str(checkpoint.get("summary", "")),
-                )
-            )
-            history.extend(
-                _message_from_data(item)
-                for item in checkpoint.get("keep_messages", [])
-                if isinstance(item, dict)
-            )
-            events = records[checkpoint_index + 1 :]
+        for index in range(len(records) - 1, -1, -1):
+            checkpoint = records[index]
+            if checkpoint.get("type") != "compact_checkpoint":
+                continue
+            items = checkpoint.get("keep_messages")
+            summary = checkpoint.get("summary")
+            try:
+                if not isinstance(summary, str) or not summary.strip() or not isinstance(items, list):
+                    raise ValueError
+                tail = [_message_from_data(item) for item in items]
+                pending_ids = set()
+                for message in tail:
+                    results = {r.tool_use_id for r in message.tool_results}
+                    if (message.role not in ("user", "assistant", "system")
+                            or results != pending_ids or len(results) != len(message.tool_results)):
+                        raise ValueError
+                    pending_ids = {u.tool_use_id for u in message.tool_uses}
+                if pending_ids:
+                    raise ValueError
+            except (AttributeError, TypeError, ValueError, KeyError):
+                warnings.append("压缩检查点不完整，回退到此前的会话记录")
+                continue
+            snapshot = checkpoint.get("recovery_snapshot")
+            if isinstance(snapshot, dict) and snapshot.get("version") == 2:
+                from archcode.context.compactor import build_compact_messages
+                from archcode.context.task_state import normalize
+                history = build_compact_messages(summary, "", tail, normalize(snapshot))
+            else:
+                history = [Message(role="user", content="[摘要]\n" + summary), *tail]
+            events = records[index + 1 :]
+            break
 
         pending: dict[str, Any] | None = None
         pending_results: list[ToolResultBlock] = []
@@ -463,6 +480,7 @@ class SessionManager:
                     Message(
                         role="user",
                         content=str(record.get("content", "")),
+                        source=str(record.get("source", "internal")),
                         created_at=int(record.get("ts", 0)),
                     )
                 )

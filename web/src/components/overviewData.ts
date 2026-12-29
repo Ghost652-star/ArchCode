@@ -33,6 +33,10 @@ export interface Compression {
   mode: string
   status: string
   elapsed?: number
+  retained?: number
+  requests?: number
+  files?: number
+  failed_tools?: number
   total_chars?: number
   dropped?: number
   summary_preview?: string

@@ -333,7 +333,7 @@ class SubAgentRunner:
 
     async def run_to_completion(self, task: str) -> str:
         if self._inject_task:
-            self._conversation.add_user(task)
+            self._conversation.add_user(task, source="delegated")
         from archcode.context.manager import retain_inherited_tool_results
         from archcode.llm.scheduler import child
         token = child.set(True)

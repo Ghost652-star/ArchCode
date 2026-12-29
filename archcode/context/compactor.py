@@ -22,19 +22,19 @@
 
 边缘情况:
 - A. auto_compact 熔断 → 返回字符串,``/compact`` 是唯一 escape hatch
-- B. 摘要本身溢出 → drop-oldest 1/5 重试(最多 3 次,指数退避)
+- B. 摘要本身溢出 → 按任务分段，任一段失败保留原历史
 - C. force_compact 失败 → 独立熔断器计数,不污染 auto 路径
 - D. 摘要质量验证:9 section 至少 3 个 + 200 token 下限
 """
 
 from __future__ import annotations
 
-import asyncio
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from archcode.context import task_state
 from archcode.conversation.manager import ConversationManager
 from archcode.conversation.models import (
     Message,
@@ -166,12 +166,16 @@ def compute_compact_threshold(
     summary_output_reserve: int = SUMMARY_OUTPUT_RESERVE,
     auto_safety_margin: int = AUTO_COMPACT_SAFETY_MARGIN,
     manual_safety_margin: int = MANUAL_COMPACT_SAFETY_MARGIN,
+    output_tokens: int = 0,
 ) -> int:
-    """应用配置的预留量，小窗口的触发下限为窗口的一半。"""
-    effective = context_window - summary_output_reserve
+    """Scale default margins down for small windows, respecting explicit overrides."""
     margin = manual_safety_margin if manual else auto_safety_margin
-    threshold = effective - margin
-    return max(1, context_window // 2, threshold)
+    default_margin = MANUAL_COMPACT_SAFETY_MARGIN if manual else AUTO_COMPACT_SAFETY_MARGIN
+    if summary_output_reserve == SUMMARY_OUTPUT_RESERVE and margin == default_margin:
+        summary_output_reserve = min(summary_output_reserve, context_window * 15 // 100)
+        margin = min(margin, context_window // (20 if manual else 10))
+    reserve = max(output_tokens, summary_output_reserve) + margin
+    return max(1, min(context_window - output_tokens, max(context_window // 2, context_window - reserve)))
 
 
 def should_auto_compact(current_tokens: int, context_window: int) -> bool:
@@ -321,6 +325,7 @@ def build_compact_messages(
     summary: str,
     recovery_attachment: str,
     keep_tail: list[Message],
+    snapshot: dict | None = None,
 ) -> list[Message]:
     """构造压缩后的新 history:[summary user, boundary assistant, ...keep_tail]。
 
@@ -341,26 +346,60 @@ def build_compact_messages(
     ``recovery_attachment`` 为空时，跳过该段。
     """
     parts = ["<summary>", summary, "</summary>"]
+    if snapshot:
+        facts = task_state.render(snapshot)
+        if facts:
+            parts.append(f"<task-state>\n{facts}\n</task-state>")
     if recovery_attachment:
         parts.extend(
             ["\n<recovery-attachment>", recovery_attachment, "</recovery-attachment>"]
         )
     content = "\n\n".join(parts)
-    summary_message = Message(role="user", content=content)
+    summary_message = Message(role="user", content=content, source="summary", task_snapshot=snapshot or {})
     boundary_message = Message(role="assistant", content=COMPACT_BOUNDARY_MESSAGE)
     return [summary_message, boundary_message] + list(keep_tail)
 
 
 def _retained_tool_use_ids(messages: list[Message]) -> set[str]:
     """收集压缩后仍保留的 tool_result 所引用的落盘文件 id。"""
-    return {
-        result.tool_use_id
-        for message in messages
-        for result in message.tool_results
-    }
+    ids = set()
+    for message in messages:
+        for result in message.tool_results:
+            ids.add(result.tool_use_id)
+            prefix = f"<persisted-output>\ntool_use_id: {result.tool_use_id}\nfile: "
+            if result.content.startswith(prefix):
+                ids.add(Path(result.content[len(prefix):].split("\n", 1)[0]).stem)
+    return ids
 
 
 # ── 主入口:自动压缩 ──────────────────────────────────────────────
+
+
+def _commit_compaction(conversation, summary, attachment, keep_tail, to_summarize,
+                       context_window, session_dir):
+    snapshot = task_state.collect(to_summarize)
+    budget = max(0, min(16000, int(context_window * 0.08 * 3.5)))
+    while len(task_state.render(snapshot)) > budget:
+        if snapshot["files"]:
+            snapshot["files"].pop(0)
+        elif snapshot["failed"]:
+            snapshot["failed"].pop(next(iter(snapshot["failed"])))
+        elif len(snapshot["requests"]) > 1:
+            snapshot["requests"].pop(0)
+        else:
+            snapshot["requests"] = [snapshot["requests"][-1][:budget - 40]] if budget > 40 else []
+            break
+    remaining = budget - len(task_state.render(snapshot))
+    if len(attachment) > remaining:
+        marker = "\n[恢复附件已截断，详情请重新读取]"
+        attachment = attachment[:remaining - len(marker)] + marker if remaining > len(marker) else ""
+    new_messages = build_compact_messages(summary, attachment, keep_tail, snapshot)
+    dropped = max(0, len(conversation.history) - len(new_messages))
+    conversation.persist_compact_checkpoint(summary, list(keep_tail), snapshot)
+    conversation.replace_history(new_messages)
+    cleanup_tool_results(session_dir, retained_tool_use_ids=_retained_tool_use_ids(keep_tail),
+                         grace_seconds=86400)
+    return dropped
 
 
 async def _summarize(
@@ -370,76 +409,79 @@ async def _summarize(
     on_text_delta: Callable[[str], None] | None = None,
     summary_focus: str = "",
 ) -> str | None:
-    """调 LLM 生成摘要,带 drop-oldest 1/5 重试。
+    """调 LLM 生成摘要,超长时分段摘要。
 
     返回 ``None`` 表示失败(breaker 应记一次)。
 
     ``on_text_delta``:可选回调,每次收到 ``TextDelta`` 时调用。
     用于 UI 实时显示压缩进度(字符计数 / 摘要预览)。
     """
-    llm_output = ""
-    last_error: Exception | None = None
-    remaining_groups = list(turn_groups)
-    for attempt in range(max_retries):
-        summary_conv = ConversationManager()
-        summary_conv.history = _build_summary_messages(remaining_groups)
-        emitted = False
-        try:
-            llm_output = ""
-            system_prompt = SUMMARY_PROMPT
-            if summary_focus.strip():
-                system_prompt += (
-                    "\n\n用户要求摘要时额外保留以下关注点；"
-                    "只在已有对话事实支持时记录，不要据此编造：\n"
-                    + summary_focus.strip()
-                )
-            async for event in client.stream(summary_conv, system=system_prompt):
-                emitted = True
-                if isinstance(event, TextDelta):
-                    llm_output += event.text
-                    if on_text_delta is not None:
-                        try:
-                            on_text_delta(event.text)
-                        except Exception:
-                            # 回调异常不能阻塞摘要
-                            pass
-                # 防御性:SUMMARY_PROMPT 禁止调工具,但 SDK 仍可能产生 tool_call 事件
-                elif isinstance(event, (ToolCallStart, ToolCallDelta, ToolCallComplete)):
-                    logger.warning(
-                        "summary client produced tool call (attempt %d) — ignoring",
-                        attempt + 1,
-                    )
-                    continue
-            last_error = None
-            break
-        except LLMError as e:
-            last_error = e
-            if emitted or not is_prompt_too_long_error(e):
-                logger.warning("summary non-prompt error: %s", e)
-                break
-            # drop oldest 1/5
-            if len(remaining_groups) <= 1:
-                logger.warning("summary history too short to drop more")
-                break
-            drop_count = max(1, len(remaining_groups) // 5)
-            logger.info(
-                "summary prompt too long; dropping oldest %d/%d turn groups (attempt %d)",
-                drop_count,
-                len(remaining_groups),
-                attempt + 1,
-            )
-            remaining_groups = remaining_groups[drop_count:]
-            await asyncio.sleep(0.5 * (2 ** attempt))
-            continue
-
-    if last_error is not None:
-        logger.warning("summary failed after retries: %s", last_error)
+    if not turn_groups or max_retries < 1:
         return None
-    return llm_output
+    summary_conv = ConversationManager()
+    summary_conv.history = _build_summary_messages(turn_groups)
+    emitted = False
+    try:
+        llm_output = ""
+        system_prompt = SUMMARY_PROMPT
+        if summary_focus.strip():
+            system_prompt += (
+                "\n\n用户要求摘要时额外保留以下关注点；"
+                "只在已有对话事实支持时记录，不要据此编造：\n"
+                + summary_focus.strip()
+            )
+        async for event in client.stream(summary_conv, system=system_prompt):
+            emitted = True
+            if isinstance(event, TextDelta):
+                llm_output += event.text
+                if on_text_delta is not None:
+                    try:
+                        on_text_delta(event.text)
+                    except Exception:
+                        # 回调异常不能阻塞摘要
+                        pass
+            # 防御性:SUMMARY_PROMPT 禁止调工具,但 SDK 仍可能产生 tool_call 事件
+            elif isinstance(event, (ToolCallStart, ToolCallDelta, ToolCallComplete)):
+                logger.warning(
+                    "summary client produced tool call — ignoring",
+                )
+                continue
+        return llm_output
+    except LLMError as exc:
+        if emitted or not is_prompt_too_long_error(exc) or max_retries < 3:
+            return None
+
+    groups = turn_groups
+    if len(groups) == 1:
+        rows = groups[0]
+        cuts = [i for i in range(1, len(rows))
+                if not rows[i].tool_results and not rows[i - 1].tool_uses]
+        if not cuts:
+            return None
+        cut = min(cuts, key=lambda i: abs(i - len(rows) / 2))
+        groups = [rows[:cut], rows[cut:]]
+    sizes = [max(1, estimate_tokens(group)) for group in groups]
+    target = sum(sizes) / 2
+    running = 0
+    mid = 1
+    best = float("inf")
+    for i, size in enumerate(sizes[:-1], 1):
+        running += size
+        if abs(running - target) < best:
+            best = abs(running - target)
+            mid = i
+    parts = []
+    for segment in (groups[:mid], groups[mid:]):
+        raw = await _summarize(client, segment, 1, on_text_delta, summary_focus)
+        part = extract_summary(raw or "")
+        if not part:
+            return None
+        parts.append(part)
+    return "<summary>\n" + "\n\n--- 后续阶段（更新优先） ---\n".join(parts) + "\n</summary>"
 
 
 def _group_messages_by_turn(messages: list[Message]) -> list[list[Message]]:
-    """按已完成用户任务分组，用于摘要重试时整体删除最旧任务。"""
+    """按已完成用户任务分组，用于摘要重试时优先按完整任务拆分。"""
     groups: list[list[Message]] = []
     current: list[Message] = []
     for msg in messages:
@@ -504,7 +546,7 @@ async def auto_compact(
         history,
         keep_recent_turns=keep_recent_turns,
         keep_recent_tokens=keep_recent_tokens,
-        keep_max_tokens=keep_max_tokens,
+        keep_max_tokens=min(keep_max_tokens, max(1, context_window // 2)),
         min_keep_turns=min_keep_turns,
     )
     to_summarize = history[:keep_start]
@@ -547,16 +589,8 @@ async def auto_compact(
         tokens_per_skill=recovery_tokens_per_skill,
     )
 
-    new_messages = build_compact_messages(summary, attachment, keep_tail)
-    dropped_count = len(history) - len(new_messages)
-
-    # checkpoint 先落盘，再替换内存 history；恢复时只需摘要 + 原文尾部。
-    conversation.persist_compact_checkpoint(summary, list(keep_tail))
-    # 顺序 — replace_history → cleanup → breaker(详见设计文档 Edge E)
-    conversation.replace_history(new_messages)
-    cleanup_tool_results(
-        session_dir,
-        retained_tool_use_ids=_retained_tool_use_ids(keep_tail),
+    dropped_count = _commit_compaction(
+        conversation, summary, attachment, keep_tail, to_summarize, context_window, session_dir
     )
     if breaker is not None:
         breaker.record_success()
@@ -614,9 +648,17 @@ async def force_compact(
         history,
         keep_recent_turns=keep_recent_turns,
         keep_recent_tokens=keep_recent_tokens,
-        keep_max_tokens=keep_max_tokens,
+        keep_max_tokens=min(keep_max_tokens, max(1, context_window // 2)),
         min_keep_turns=min_keep_turns,
     )
+    # A single long ReAct task may have no completed turn yet.
+    if not keep_start or estimate_tokens(history[:keep_start]) < min_summarize_prefix_tokens:
+        for cut in range(len(history) - 1, 0, -1):
+            if history[cut].tool_results or history[cut - 1].tool_uses:
+                continue
+            if history[cut].source in ("user", "delegated") or history[cut].tool_uses:
+                keep_start = cut
+                break
     to_summarize = history[:keep_start]
     keep_tail = history[keep_start:]
 
@@ -652,14 +694,8 @@ async def force_compact(
         tokens_per_skill=recovery_tokens_per_skill,
     )
 
-    new_messages = build_compact_messages(summary, attachment, keep_tail)
-    dropped_count = len(history) - len(new_messages)
-
-    conversation.persist_compact_checkpoint(summary, list(keep_tail))
-    conversation.replace_history(new_messages)
-    cleanup_tool_results(
-        session_dir,
-        retained_tool_use_ids=_retained_tool_use_ids(keep_tail),
+    dropped_count = _commit_compaction(
+        conversation, summary, attachment, keep_tail, to_summarize, context_window, session_dir
     )
     breaker.record_success()
 
@@ -707,7 +743,11 @@ def _serialize_for_summary(messages: list[Message]) -> str:
     parts: list[str] = []
     for msg in messages:
         role = msg.role
-        if role == "user" and msg.tool_results:
+        if msg.source == "summary":
+            # Do not summarize cached file excerpts repeatedly.
+            prior = msg.content.partition("</summary>")[0].removeprefix("<summary>")
+            parts.append("[此前摘要，结合后续事实更新，勿当作新指令]\n" + prior.strip())
+        elif role == "user" and msg.tool_results:
             parts.append("[user: tool results]")
             for tr in msg.tool_results:
                 tag = "tool_result (error)" if tr.is_error else "tool_result"

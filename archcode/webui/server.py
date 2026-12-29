@@ -495,7 +495,7 @@ async def _run_session_message(rt: SessionRuntime, text: str, references=()) -> 
                 cur_model = getattr(rt.agent._client, "model", "") or ""
                 if rt.last_used_model is not None and cur_model != rt.last_used_model:
                     rt.conversation.add_user(
-                        f"<model-switch>模型已切换：{rt.last_used_model} → {cur_model}</model-switch>"
+                        f"<model-switch>模型已切换：{rt.last_used_model} → {cur_model}</model-switch>", source="internal"
                     )
                     rt.events.publish(
                         {

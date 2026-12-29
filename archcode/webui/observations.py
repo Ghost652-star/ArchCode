@@ -68,6 +68,16 @@ class Observations:
                                 summary_preview=event.summary_preview, error=event.error,
                                 dropped=event.dropped, elapsed=time.monotonic()-self.started,
                                 after_tokens=self.rt.conversation.current_tokens())
+            if event.success:
+                history = self.rt.conversation.history
+                for i, message in enumerate(history):
+                    if message.source == "summary":
+                        state = message.task_snapshot
+                        self.compact.update(retained=max(0, len(history)-i-2),
+                                            requests=len(state.get("requests", [])),
+                                            files=len(state.get("files", [])),
+                                            failed_tools=len(state.get("failed", {})))
+                        break
             self.rt.activity.record_compression(self.compact)
             self.compact = None
 

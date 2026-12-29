@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import os
+import time
 from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -65,12 +66,12 @@ class ContentReplacementState:
     - ``per_message_evaluated``:已经跑过 Pass 2 的 message 列表
       (避免下一轮重复扫描;Pass 3 走 turn 计数自然处理)
 
-    注意:这是进程内状态,不做跨会话持久化。ArchCode 没有 session resume。
+    状态仅在进程内冻结。恢复会话时从已有 preview 重建落盘引用。
     """
 
     seen_ids: set[str] = field(default_factory=set)
     replacements: dict[str, str] = field(default_factory=dict)
-    per_message_evaluated: set[int] = field(default_factory=set)
+    per_message_evaluated: set[tuple[str, ...]] = field(default_factory=set)
 
 
 # ── 落盘语义 ────────────────────────────────────────────────────────
@@ -99,6 +100,8 @@ def persist_tool_result(
     内容相同的 tool_result 必须得到相同的 preview 字符串,否则 prompt cache
     前缀会断。
     """
+    if not tool_use_id or any(char in tool_use_id for char in ("/", "\\", ":", "\0")):
+        raise ValueError("Invalid tool result identifier")
     session_dir.mkdir(parents=True, exist_ok=True)
     file_path = session_dir / f"{tool_use_id}.txt"
     try:
@@ -116,6 +119,24 @@ def persist_tool_result(
             pass
         raise
     return file_path
+
+
+def store_result(tool_use_id: str, content: str, session_dir: Path) -> Path:
+    """Reuse identical output, never point a preview at different bytes."""
+    from uuid import uuid4
+
+    path = persist_tool_result(tool_use_id, content, session_dir)
+    if path is not None:
+        return path
+    existing = session_dir / f"{tool_use_id}.txt"
+    if not existing.is_symlink() and existing.is_file():
+        with existing.open("r", encoding="utf-8", newline="") as stream:
+            if stream.read(len(content) * 2 + 1) == content.replace("\n", os.linesep):
+                return existing
+    path = persist_tool_result(uuid4().hex, content, session_dir)
+    if path is None:
+        raise FileExistsError("Could not reserve tool result file")
+    return path
 
 
 def make_persisted_preview(
@@ -235,12 +256,14 @@ def apply_tool_result_budget(
         new_results: list[ToolResultBlock] = []
         mutated = False
         for tr in message.tool_results:
+            # On restart the checkpoint contains previews but the in-memory
+            # replacement table starts empty. Never snip a persisted pointer.
+            if (tr.tool_use_id not in state.seen_ids
+                    and tr.content.startswith(f"<persisted-output>\ntool_use_id: {tr.tool_use_id}\nfile: ")
+                    and tr.content.endswith("</persisted-output>")):
+                state.replacements[tr.tool_use_id] = tr.content.split("\n", 3)[2][6:]
+                state.seen_ids.add(tr.tool_use_id)
             if tr.tool_use_id in state.seen_ids:
-                # 已评估过:如果决定过替换,用冻结的 preview
-                if tr.tool_use_id in state.replacements:
-                    # 重新构造 preview (因为是 in-memory,丢过原内容)
-                    # 实际上 record 已经被替换成 preview 了,保持不变
-                    pass
                 new_results.append(tr)
                 continue
 
@@ -250,11 +273,7 @@ def apply_tool_result_budget(
                 continue
 
             # 落盘 + preview
-            path = persist_tool_result(tr.tool_use_id, tr.content, session_dir)
-            if path is None:
-                # 已存在(并发场景),不重写,保持原 content 不变
-                new_results.append(tr)
-                continue
+            path = store_result(tr.tool_use_id, tr.content, session_dir)
             preview = make_persisted_preview(
                 tr.content, tr.tool_use_id, path, preview_chars
             )
@@ -279,12 +298,11 @@ def apply_tool_result_budget(
             message.tool_results = new_results
 
     # ── Pass 2:单消息聚合超限 ────────────────────────────────────
-    for idx, message in enumerate(history):
+    for message in history:
         if not message.tool_results:
             continue
-        # 用 message id 作为评估单元 key (list id)
-        # 用 idx 不稳定(insert 会变),改成对 (idx, len(message.tool_results))
-        eval_key = (idx, len(message.tool_results))
+        # 与 Pass 1 共用调用身份，压缩、插入和 Fork 后不依赖消息位置。
+        eval_key = tuple(tr.tool_use_id for tr in message.tool_results)
         if eval_key in state.per_message_evaluated:
             continue
         state.per_message_evaluated.add(eval_key)
@@ -307,9 +325,7 @@ def apply_tool_result_budget(
             if tr.tool_use_id in state.replacements:
                 # 已经是 preview 长度,不会膨胀,可以不动
                 continue
-            path = persist_tool_result(tr.tool_use_id, tr.content, session_dir)
-            if path is None:
-                continue  # 并发已存在
+            path = store_result(tr.tool_use_id, tr.content, session_dir)
             preview = make_persisted_preview(
                 tr.content, tr.tool_use_id, path, preview_chars
             )
@@ -354,6 +370,20 @@ def apply_tool_result_budget(
                 new_results.append(tr)
                 continue
 
+            if tr.is_error:
+                # Keep a retrievable diagnostic copy for failed tools.
+                try:
+                    path = store_result(tr.tool_use_id, tr.content, session_dir)
+                except (ValueError, OSError):
+                    new_results.append(tr)
+                    continue
+                state.replacements[tr.tool_use_id] = str(path)
+                preview = make_persisted_preview(tr.content, tr.tool_use_id, path, old_result_snip_chars)
+                new_results.append(ToolResultBlock(tr.tool_use_id, preview, True))
+                records.append(ContentReplacementRecord(tool_use_id=tr.tool_use_id, reason="stale",
+                                                        preview_len=len(preview), persisted_path=path))
+                mutated = True
+                continue
             snippet = tr.content[:old_result_snip_chars]
             snipped = f"{snippet}\n... <snipped>"
             new_results.append(
@@ -375,6 +405,12 @@ def apply_tool_result_budget(
         if mutated:
             message.tool_results = new_results
 
+    if records and conversation.baseline_tokens:
+        # An anchor covers only the prefix sent to the model.
+        changed = {record.tool_use_id for record in records}
+        if any(result.tool_use_id in changed
+               for msg in history[:conversation.anchor_count] for result in msg.tool_results):
+            conversation.reset_usage_anchor()
     return records
 
 
@@ -409,6 +445,7 @@ def cleanup_tool_results(
     session_dir: Path,
     *,
     retained_tool_use_ids: set[str] | None = None,
+    grace_seconds: int = 0,
 ) -> None:
     """压缩完成后删除不再被 history 引用的落盘工具结果。
 
@@ -426,6 +463,13 @@ def cleanup_tool_results(
         # Each child owns its subdirectory. The parent may compact concurrently.
         if entry.is_dir() or entry.name in retained_files or entry in _active_result_references:
             continue
-        entry.unlink(missing_ok=True)
+        try:
+            if grace_seconds and (entry.suffix != ".txt" or
+                                  time.time() - entry.stat().st_mtime < grace_seconds):
+                continue
+            entry.unlink(missing_ok=True)
+        except OSError:
+            # Cleanup is best effort after the checkpoint has committed.
+            continue
 
 from archcode.paths import project_data_dir

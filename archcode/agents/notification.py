@@ -60,7 +60,7 @@ def make_background_notifier(
     def _drain(conversation: ConversationManager) -> None:
         drained = task_manager.drain_notifications()
         for task in drained:
-            conversation.add_user(format_task_notification(task))
+            conversation.add_user(format_task_notification(task), source="notification")
         if drained:
             log.debug("bg notifications drained: %d", len(drained))
 

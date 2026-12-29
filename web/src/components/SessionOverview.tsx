@@ -272,6 +272,8 @@ function CompressionList({ rows }: { rows: Compression[] }) {
         {saved && ' · 节省 ' + fmtPercent(1 - row.after_tokens / row.before_tokens)}</p>}
       {row.total_chars != null && <p>摘要字符数 {fmtInt(row.total_chars)}</p>}
       {row.dropped != null && <p>{row.mode === 'layer1' ? '精简工具结果' : '移除消息'} {fmtInt(row.dropped)} 条</p>}
+      {row.retained != null && <p>保留原文 {row.retained} 条 · 任务摘录 {row.requests} 条 · 文件操作 {row.files} 条
+        {!!row.failed_tools && <> · 未见同参数成功重试 {row.failed_tools} 项</>}</p>}
       {row.summary_preview && <p>{row.summary_preview}</p>}
       {row.error && <p role="alert">{row.error}</p>}
     </details>

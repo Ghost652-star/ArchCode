@@ -2,7 +2,7 @@
 
 子模块:
 - ``manager.py``    Layer 1:工具结果预算(三 Pass 替换 + 决策冻结)
-- ``compactor.py``  Layer 2:LLM 摘要(auto / force / 熔断器 / drop-oldest 重试)
+- ``compactor.py``  Layer 2:LLM 摘要(auto / force / 熔断器 / 超长分段摘要)
 - ``recovery.py``   RecoveryState(线程安全的文件 / skills 记录)+ 附件渲染
 """
 
