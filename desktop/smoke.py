@@ -35,7 +35,11 @@ with tempfile.TemporaryDirectory(prefix="ArchCode 测试 ") as tmp:
         project.mkdir()
         def post(path, body, method="POST"):
             request = urllib.request.Request(base+path, json.dumps(body).encode(), {"Content-Type":"application/json"},method=method)
-            return json.load(client.open(request,timeout=20))
+            try:
+                return json.load(client.open(request,timeout=20))
+            except urllib.error.HTTPError as e:
+                detail = e.read().decode("utf-8", "replace")
+                raise urllib.error.HTTPError(e.url, e.code, f"{detail} [request={str(body)[:200]}]", e.headers, None)
         def wait_idle(label):
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
