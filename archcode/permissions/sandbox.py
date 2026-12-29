@@ -28,6 +28,7 @@ class PathSandbox:
         extra_allowed: list[str] | None = None,
     ) -> None:
         root = Path(project_root).resolve()
+        self.memory_resolver = None
         self.result_dir: Path | None = None
         self.plan_target: Path | None = None
         self._allowed_roots: list[Path] = [
@@ -44,6 +45,13 @@ class PathSandbox:
 
     def target(self, path: str, *, read_result: bool = False) -> Path:
         """Resolve existing ancestors (including links) and normalize missing suffixes."""
+        if path.lower().startswith("memory:"):
+            scope, _, relative = path.removeprefix("memory://").partition("/")
+            if read_result and self.memory_resolver and scope in ("user", "project"):
+                target = self.memory_resolver(scope, relative)
+                if target:
+                    return target
+            raise ValueError("无效的记忆链接，仅允许 ReadFile 读取有效条目")
         p = Path(path).expanduser()
         if not p.is_absolute():
             p = self.project_root / p

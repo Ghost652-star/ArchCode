@@ -39,6 +39,7 @@ from archcode.conversation.models import estimate_tokens
 from archcode.llm.client import create_client
 from archcode.logctx import set_session_id
 from archcode.memory import SessionManager
+from archcode.webui.memory_api import register_memory
 from archcode.memory.session import (
     RECOVERY_BOUNDARY_MESSAGE,
     TIME_GAP_BOUNDARY_MESSAGE,
@@ -178,7 +179,7 @@ _TYPE_MAP = {
         "summary_preview": e.summary_preview,
     },
     "InstructionDiagnosticsEvent": lambda e: {
-        "diagnostics": [asdict(d) for d in e.diagnostics]
+        "diagnostics": [dict(asdict(d), source_path=str(d.source_path)) for d in e.diagnostics]
     },
 }
 
@@ -330,6 +331,9 @@ def _owned_session(session_id: str, workspace: str | None) -> SessionRuntime | N
     if rt and workspace and Path(workspace).resolve() != rt.workspace.work_dir:
         raise HTTPException(404, f"session not found in workspace: {session_id}")
     return rt
+
+
+register_memory(app, _registry, _registered_workspace, _owned_session)
 
 
 @app.post("/api/sessions/{session_id}/resume")

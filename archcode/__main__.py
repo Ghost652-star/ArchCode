@@ -48,6 +48,8 @@ async def _run_prompt(
     session = SessionManager(work_dir).create()
     session.bind(conversation)
     try:
+        if getattr(agent, "memory_manager", None):
+            agent.memory_manager.auto_extract = False
         result = await agent.run_to_completion(prompt, conversation)
         for message in format_instruction_diagnostics(agent.last_instruction_diagnostics):
             print(message, file=sys.stderr)

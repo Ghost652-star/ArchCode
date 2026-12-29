@@ -385,6 +385,8 @@ class RuntimeRegistry:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await asyncio.gather(*(rt.agent.finish_memory() for rt in self.sessions.values()
+                               if hasattr(rt.agent, "finish_memory")))
         for rt in tuple(self.sessions.values()):
             stop = getattr(rt.agent, "stop_background_work", None)
             if stop is not None:
@@ -393,6 +395,7 @@ class RuntimeRegistry:
                 rt.events.finish()
 
     async def shutdown(self) -> None:
+        self.writes_frozen = True
         await self.stop_runs()
         for rt in self.sessions.values():
             if rt.activity:

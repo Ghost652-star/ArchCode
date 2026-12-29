@@ -19,7 +19,7 @@ class ReadFile(FileTool):
     is_concurrency_safe = True
 
     class Params(BaseModel):
-        file_path: str = Field(description="Absolute or relative path to the file to read")
+        file_path: str = Field(description="Absolute or relative file path, or an exact memory:// catalog link")
         offset: int = Field(default=0, ge=0, description="Line offset to start reading from (0-based)")
         limit: int = Field(default=2000, ge=1, description="Maximum number of lines to read")
 
@@ -66,6 +66,8 @@ class ReadFile(FileTool):
         if column or params.column:
             status += " (partial line)"
         output = "\n".join([*rows, status])
+        if params.file_path.startswith("memory://"):
+            return ToolResult(output)
         if getattr(self, "pending_id", None):
             self.state.pending[self.pending_id] = (output, path, doc.version, start, end)
         else:

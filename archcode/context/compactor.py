@@ -538,7 +538,7 @@ async def auto_compact(
         if conversation.current_tokens() < threshold:
             return None
 
-    history = conversation.history
+    history = [m for m in conversation.history if not m.is_memory_index]
     if len(history) == 0:
         return None
 
@@ -640,7 +640,7 @@ async def force_compact(
             "强制压缩已熔断(连续失败次数达上限)。请使用 /new 开启新会话。"
         )
 
-    history = conversation.history
+    history = [m for m in conversation.history if not m.is_memory_index]
     if len(history) == 0:
         return None
 
@@ -743,6 +743,8 @@ def _serialize_for_summary(messages: list[Message]) -> str:
     parts: list[str] = []
     for msg in messages:
         role = msg.role
+        if msg.is_memory_index:
+            continue
         if msg.source == "summary":
             # Do not summarize cached file excerpts repeatedly.
             prior = msg.content.partition("</summary>")[0].removeprefix("<summary>")

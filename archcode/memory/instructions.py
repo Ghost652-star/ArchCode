@@ -142,7 +142,9 @@ class InstructionDocumentLoader:
                         code="instruction_budget_exceeded",
                         source_path=source.path,
                         line=None,
-                        message="Expanded instruction source exceeds remaining token budget.",
+                        message=(f"指令来源已跳过，估算 {tokens} token，剩余 "
+                                 f"{self._limits.max_compiled_tokens - used_tokens}，"
+                                 f"上限 {self._limits.max_compiled_tokens}。请精简正文或引用文件。"),
                     )
                 )
                 continue

@@ -31,6 +31,7 @@ from archcode.llm.events import (
 from archcode.permissions import Decision, PermissionChecker, PermissionMode
 from archcode.permissions.checker import extract_content
 from archcode.hooks.models import HookContext, ToolRejectedError
+from archcode.memory.long_term import MemoryConflict
 from archcode.memory import (
     InstructionDiagnostic,
     InstructionDocumentLoader,
@@ -610,7 +611,12 @@ class Agent:
         """
         if self._memory_manager is None:
             return False
-        context = self._memory_manager.load_context()
+        try:
+            context = self._memory_manager.load_context()
+        except (MemoryConflict, OSError, ValueError, RuntimeError):
+            log.warning("Memory catalog unavailable")
+            self._memory_manager.status = {"state": "failed", "error": "storage"}
+            return conversation.refresh_memory_context("", -1, -1)
         return conversation.refresh_memory_context(
             context.content,
             context.user_revision,
@@ -715,12 +721,19 @@ class Agent:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    def _schedule_memory_extraction(self, conversation: ConversationManager) -> None:
+    async def finish_memory(self):
+        if self._memory_tasks:
+            await asyncio.wait(tuple(self._memory_tasks), timeout=3)
+
+    def _schedule_memory_extraction(self, conversation: ConversationManager, goal="") -> None:
         """最终回复后后台提取记忆，绝不阻塞用户拿到结果。"""
         if self._memory_manager is None or self._spawned:
             return
-        snapshot = copy(conversation)
-        snapshot.history = list(conversation.history)
+        if not self._memory_manager.auto_extract:
+            return
+        snapshot = self._memory_manager._task_snapshot(conversation, goal)
+        if not snapshot:
+            return
         task = asyncio.create_task(self._memory_manager.extract(self._client, snapshot))
         self._memory_tasks.add(task)
         task.add_done_callback(self._memory_tasks.discard)
@@ -828,6 +841,14 @@ class Agent:
             return
         normalized_args = params.model_dump(exclude_none=True)
         sandbox = getattr(self._permission_checker, "sandbox", None)
+        checker = self._permission_checker
+        if tc.tool_name == "ReadFile" and str(normalized_args.get("file_path", "")).startswith("memory://"):
+            checker = copy(checker)
+            sandbox = copy(sandbox or tool.sandbox)
+            if self._memory_manager:
+                sandbox.memory_resolver = self._memory_manager.resolve_memory_path
+            if checker is not None:
+                checker.sandbox = sandbox
         if sandbox is not None:
             sandbox.result_dir = self._session_dir.resolve() if self._session_dir else None
         if isinstance(tool, (FileTool, Glob, Grep)):
@@ -855,7 +876,7 @@ class Agent:
                         reason="Skill 专属工具(激活该 Skill 即已同意)",
                     )
             else:
-                decision = self._permission_checker.check(
+                decision = checker.check(
                     tool_name=tc.tool_name,
                     category=getattr(tool, "category", "read"),
                     arguments=normalized_args,
@@ -1038,6 +1059,8 @@ class Agent:
         recovery_key = getattr(tool_def, "recovery_key_arg", None)
         if recovery_kind == "file" and isinstance(tool, FileTool):
             path = args.get(recovery_key)
+            if isinstance(path, str) and path.startswith("memory://"):
+                return
             if isinstance(path, str) and path and not result.output.startswith("Unchanged;"):
                 try:
                     target = tool.sandbox.target(path, read_result=tc.tool_name == "ReadFile")
@@ -1652,7 +1675,6 @@ class Agent:
                         result_collector.response.cache_read,
                         result_collector.response.cache_creation,
                     )
-                    self._schedule_memory_extraction(conversation)
                     # ── observe: turn_end(hooks-design §3,每 Task 一次) ──
                     if self._hook_engine is not None:
                         hook_ctx = self._build_hook_context(
@@ -1666,6 +1688,8 @@ class Agent:
                         time.monotonic() - task_start,
                     )
                     yield TurnComplete(turn=iteration)
+                    if user_input.strip() and final_text.strip() and not abort.is_set():
+                        self._schedule_memory_extraction(conversation, user_input)
                     yield LoopComplete(total_turns=iteration, text=final_text)
                     return
 

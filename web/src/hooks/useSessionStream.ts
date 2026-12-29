@@ -44,6 +44,11 @@ export function useSessionStream(callbacks: Callbacks) {
       session.activityVersion++
     }
     switch (event.type) {
+      case 'instruction_diagnostics':
+        if (Array.isArray(event.diagnostics)) {
+          handlers.current.notify(event.diagnostics.map(d => d.source_path + ' · ' + d.message).join('\n'))
+        }
+        break
       case 'session_renamed':
         handlers.current.rename(session, String(event.session_id))
         break

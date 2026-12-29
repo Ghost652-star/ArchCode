@@ -126,42 +126,60 @@ async def handle_memory(context: CommandContext) -> None:
     if manager is None:
         context.ui.show_system("当前运行不支持长期记忆。")
         return
-    parts = context.raw_args.split(maxsplit=2)
-    command = parts[0].lower() if parts else "list"
-    if command == "list" and len(parts) == 1:
-        user_entries = manager.list_entries("user")
-        project_entries = manager.list_entries("project")
-        lines = [f"长期记忆：user {len(user_entries)} 条，project {len(project_entries)} 条"]
-        for scope, entries in (("user", user_entries), ("project", project_entries)):
-            lines.extend(f"  [{scope}] {entry.name} — {entry.description}" for entry in entries)
-        context.ui.show_system("\n".join(lines))
-        return
-    if command == "add":
-        if len(parts) != 3 or parts[1].lower() not in MEMORY_TYPES:
-            context.ui.show_system("用法：/memory add <user|feedback|project|reference> <内容>")
+    from archcode.memory.long_term import MemoryConflict
+
+    show = context.ui.show_system
+    args = context.raw_args.split(maxsplit=3)
+    command = args[0].lower() if args else "list"
+    scope = args[1] if len(args) > 1 else "all"
+    try:
+        if command == "status":
+            r = manager.status
+            show(f"最近提取 {r['state']} {r.get('at', '')} {r.get('error', '')}\n"
+                 f"新增 {r.get('created',0)} · 更新 {r.get('updated',0)} · 跳过 {r.get('skipped',0)} · "
+                 f"{r.get('elapsed_ms',0)} ms · 输入/输出 {r.get('input_tokens',0)}/{r.get('output_tokens',0)} token")
             return
-        if await manager.add_manual(parts[1].lower(), parts[2]):
-            context.ui.show_system("已添加长期记忆。")
-        else:
-            context.ui.show_system("记忆未写入：类型、内容或占位文本无效。")
-        return
-    if command == "clear":
-        if len(parts) < 2 or parts[1].lower() not in {"user", "project", "all"}:
-            context.ui.show_system("用法：/memory clear <user|project|all> --confirm")
+        if command == "add" and scope in MEMORY_TYPES and len(args) >= 3:
+            added = await manager.add_manual(scope, context.raw_args.split(maxsplit=2)[2])
+            show("已添加长期记忆。" if added else "记忆重复或内容无效。")
             return
-        scope = parts[1].lower()
-        if len(parts) != 3 or parts[2] != "--confirm":
-            context.ui.show_system(
-                f"将清除 {scope} 记忆。确认执行：/memory clear {scope} --confirm"
-            )
-            return
-        scopes = ("user", "project") if scope == "all" else (scope,)
-        removed = sum([await manager.clear_scope(item) for item in scopes])
-        context.ui.show_system(f"已清除 {removed} 条长期记忆。")
+        if scope in ("user", "project", "all"):
+            scopes = ("user", "project") if scope == "all" else (scope,)
+            if command == "list" and len(args) <= 2:
+                lines = []
+                for region in scopes:
+                    entries = manager.list_entries(region)
+                    lines.append(f"{region} {len(entries)} 条")
+                    lines.extend(f"{e.id} · {e.memory_type} · {e.source} · {e.updated_at or '时间未知'} · {e.name}"
+                                 for e in entries)
+                show("\n".join(lines))
+                return
+            if command == "clear" and len(args) >= 2:
+                if args[2:] != ["--confirm"]:
+                    show(f"确认清除全部 {scope} 记忆：/memory clear {scope} --confirm")
+                    return
+                for region in scopes:
+                    counts = manager.clear_report(region)
+                    show(f"{region} 已清除 {counts['removed']} 条，跳过 {counts['skipped']} 个文件。")
+                return
+            if scope != "all" and len(args) >= 3 and command in ("show", "delete", "update"):
+                entry = manager.detail(scope, args[2])
+                if command == "show":
+                    show(entry["content"])
+                    return
+                if command == "delete" and args[3:] != ["--confirm"]:
+                    show(f"确认删除 {entry['name']}：/memory delete {scope} {args[2]} --confirm")
+                    return
+                if len(args) == 4:
+                    manager.change_manual(scope, args[2], entry["version"],
+                                          content=args[3] if command == "update" else None)
+                    show("记忆已更新。" if command == "update" else "记忆已删除。")
+                    return
+    except (LookupError, ValueError, MemoryConflict, OSError, RuntimeError):
+        show("操作失败，请检查记忆 ID、内容、目录权限，或刷新后重试。")
         return
-    context.ui.show_system(
-        "用法：/memory [list|add <type> <内容>|clear <user|project|all> --confirm]"
-    )
+    show("/memory list [user|project] · status · add <type> <内容> · show <scope> <id> · "
+         "update <scope> <id> <内容> · delete <scope> <id> --confirm · clear <scope|all> --confirm")
 
 
 def create_skill_command(executor, skill_name: str, description: str) -> CommandSpec:

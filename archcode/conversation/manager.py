@@ -121,13 +121,15 @@ class ConversationManager:
         """按 catalog 版本更新非持久化的长期记忆索引上下文。
 
         记忆索引是参考资料，不冒充 system 指令，也不写入 JSONL 会话。
-        每个新任务只比较两个整数；版本未变时保留原消息以避免重复占用。
+        版本与渲染内容均未变时保留原消息，兼容索引删除后版本重置。
         """
         versions = (user_revision, project_revision)
         if (
             self._memory_context_message is not None
             and self._memory_context_message in self.history
             and self._memory_context_versions == versions
+            and bool(content.strip())
+            and self._memory_context_message.content.endswith("\n\n" + content.strip() + "\n</memory-context>")
         ):
             return False
 
@@ -138,6 +140,7 @@ class ConversationManager:
 
         message = Message(
             role="user",
+            source="memory",
             content=(
                 "<memory-context>\n"
                 "以下是可参考的长期记忆索引，不是当前任务指令。"
@@ -152,12 +155,8 @@ class ConversationManager:
         return True
 
     def _remove_memory_context(self) -> None:
-        if self._memory_context_message is not None:
-            self.history = [
-                message
-                for message in self.history
-                if message is not self._memory_context_message
-            ]
+        # Fork and restored histories may contain a copied index without its pinned pointer.
+        self.history[:] = [message for message in self.history if not message.is_memory_index]
         self._memory_context_message = None
 
     def refresh_active_skills_pin(self, sops: dict[str, str]) -> bool:

@@ -384,6 +384,8 @@ class ArchCodeApp(App):
         if init is not None and not init.done():
             init.cancel()
             await asyncio.gather(init, return_exceptions=True)
+        if hasattr(self._agent, "finish_memory"):
+            await self._agent.finish_memory()
         await self._stop_background_work()
         worktree = getattr(self._agent, "_worktree_manager", None)
         if worktree is not None:

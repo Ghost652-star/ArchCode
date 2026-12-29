@@ -394,3 +394,22 @@ uv run pytest                           # 全部测试
 uv run pytest tests/test_mcp_*.py       # MCP 相关
 uv run pytest -k conversation           # 按名字过滤
 ```
+
+
+## 长期记忆管理
+
+在交互式终端使用 `/memory`，或在 Web、桌面端使用设置中的长期记忆页面。
+
+| 命令 | 用途 |
+|---|---|
+| `/memory list [user或project]` | 省略作用域时显示两组记忆及 ID |
+| `/memory add <type> <正文>` | user、feedback 跨项目共享，project、reference 限当前项目 |
+| `/memory show <scope> <id>` | 查看一条正文 |
+| `/memory update <scope> <id> <正文>` | 更新后由用户手动维护 |
+| `/memory delete <scope> <id> --confirm` | 删除单条 |
+| `/memory clear <scope> --confirm` | 清空 user、project 或 all 范围内的有效条目，包含未进入模型目录的条目 |
+| `/memory status` | 查看当前会话最近的提取结果及独立用量 |
+
+手动输入上限为 8192 字符，首行作为标题。目录每个范围最多展示 200 条，合计使用不超过 25 KiB 的注入预算。正文与索引分开存储，编辑请使用管理入口，直接修改 MEMORY.md 会被重新生成的索引覆盖。旧条目没有来源信息时按未知处理，自动提取无权覆盖。
+
+设置页报告编辑冲突时，先复制未保存的内容，再重新加载。自动提取遇到版本冲突会跳过本次写入。提取诊断仅在当前运行会话中保留，模型未返回用量时统计可能为零。

@@ -1,5 +1,6 @@
+import MemorySettings from './MemorySettings'
 import {desktop,DesktopPanel} from '../Desktop'
-import {HardDrive,Monitor,Activity,Info} from 'lucide-react'
+import {HardDrive,Monitor,Activity,Info,BookOpen} from 'lucide-react'
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { Bot, Cable, Check, ChevronRight, Cpu, Palette, Puzzle, RefreshCw, ShieldCheck, Workflow, X } from 'lucide-react'
 import { accents, codeFonts, defaults, getAppearance, setAppearance, type Appearance } from '../appearance'
@@ -8,13 +9,14 @@ import { groupHooks, validAddress, mcpEntry, validatePairs, type Transport, type
 import styles from './SettingsPanel.module.css'
 
 type Scope = 'user' | 'project'
-type Section = 'models' | 'mcp' | 'skills' | 'agents' | 'hooks' | 'permissions' | 'appearance' | 'storage' | 'behavior' | 'diagnostics' | 'updates'
+type Section = 'memory' | 'models' | 'mcp' | 'skills' | 'agents' | 'hooks' | 'permissions' | 'appearance' | 'storage' | 'behavior' | 'diagnostics' | 'updates'
 
 const SECTIONS = [
   { id: 'models', label: '模型', icon: Cpu, group: '连接', desc: '配置模型供应商、接口地址和可用模型。' },
   { id: 'mcp', label: 'MCP 服务器', icon: Cable, desc: '连接外部工具与数据源。' },
   { id: 'skills', label: 'Skills', icon: Puzzle, group: '智能体', desc: '查看已加载的技能及其来源。' },
   { id: 'agents', label: '子 Agent', icon: Bot, desc: '管理专用代理的提示词、工具和执行方式。' },
+  { id: 'memory', label: '长期记忆', icon: BookOpen, desc: '管理跨会话保留的知识与偏好。更改将在下一次任务开始时生效。' },
   { id: 'hooks', label: 'Hooks', icon: Workflow, desc: '在指定事件发生时自动执行操作。' },
   { id: 'permissions', label: '权限', icon: ShieldCheck, desc: '选择当前会话执行操作时的确认方式。' },
   { id: 'appearance', label: '外观', icon: Palette, group: '偏好', desc: '更改即时生效，保存在当前浏览器中。' },
@@ -72,7 +74,7 @@ export default function SettingsPanel({
   const [hookEdit, setHookEdit] = useState<number | 'new' | null>(null)
   const [mode, setMode] = useState('default')
   const active = SECTIONS.find(item => item.id === section)!
-  const scoped = ['models', 'mcp', 'agents', 'hooks'].includes(section)
+  const scoped = ['memory', 'models', 'mcp', 'agents', 'hooks'].includes(section)
   const dialog = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     const element = dialog.current!
@@ -217,7 +219,7 @@ export default function SettingsPanel({
             <option value="project">项目</option>
           </select>}
           <span className={styles.notice} role="status">{notice}</span>
-          {section !== 'appearance' && <button
+          {section !== 'appearance' && section !== 'memory' && <button
             aria-label="重载配置"
             className={styles.closeBtn}
             title="重扫技能/子代理定义并重建 hooks(技能/代理/hooks 改动保存后点此即生效)"
@@ -290,6 +292,7 @@ export default function SettingsPanel({
               <h2>{active.label}</h2>
               <span>{active.desc}</span>
             </div>
+            {section === 'memory' && <MemorySettings key={scope + workspace} {...{scope, workspace, sessionId, dirty, setSaving}} />}
             {desktop && ["storage","behavior","diagnostics","updates"].includes(section) && <DesktopPanel section={section} workspace={workspace}/>}
             {savedPath && <div className={styles.hint}>已写入 {savedPath}</div>}
             {diagnostics.map((msg, i) => <div key={i} className={styles.errorText}>{msg}</div>)}

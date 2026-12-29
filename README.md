@@ -111,6 +111,28 @@ uv run archcode -w "../my-project" -p "请找出项目入口和测试命令，�
 
 </details>
 
+## 长期记忆
+
+Web 和桌面端打开 **设置 → 长期记忆**，用左上角的作用域选择「项目」或「用户」。支持查找、筛选、新建、编辑、删除和清空。列表下方可查看当前会话最近一次提取的状态和用量。修改在下一次任务开始时刷新。
+
+- **项目记忆**只供当前项目使用。交互式主 Agent 完成任务后可能额外请求一次模型，自动提取项目知识或参考资料。自动提取不能删除条目、覆盖手动维护的条目或写入用户记忆。子 Agent 和单次调用 `-p` 不发起提取。
+- **用户记忆**由你手动保存，所有项目均可读取。保存前请确认没有仅属于某个仓库的约定。旧版用户记忆仍会共享，可在设置中检查和删除。
+- **读取与隐私**。目录会发送给当前模型，正文按需通过 `ReadFile` 读取。记忆使用本地 Markdown 明文保存。避免写入密码、密钥或其他敏感信息。清空记忆不会擦除旧会话中已出现的内容。
+
+终端交互模式示例
+
+```text
+/memory add user 用中文解释代码
+/memory add project 运行测试使用 uv run pytest
+/memory list project
+/memory show project <id>
+/memory update project <id> 运行测试使用 uv run pytest -q
+/memory delete project <id> --confirm
+/memory status
+```
+
+`<id>` 使用列表中的标识。批量删除前请确认作用域，详见[长期记忆管理](REFERENCE.md#长期记忆管理)。
+
 ## 架构
 
 ```mermaid

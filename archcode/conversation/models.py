@@ -41,7 +41,13 @@ class Message:
     # 消息创建时刻(epoch ms,WebUI 用户气泡时间的数据源,§13-A1)。
     created_at: int = field(default_factory=lambda: int(time.time() * 1000))
     source: str = field(default="internal", compare=False)
+
     task_snapshot: dict = field(default_factory=dict, compare=False, repr=False)
+
+    @property
+    def is_memory_index(self) -> bool:
+        return self.source == "memory" or (self.source == "internal" and self.role == "user"
+                                          and self.content.startswith("<memory-context>"))
 
 
 _CHARS_PER_TOKEN = 3.5
