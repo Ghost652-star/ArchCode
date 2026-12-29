@@ -2,49 +2,55 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from pydantic import BaseModel, Field
 
-from archcode.tools.base import Tool, ToolResult, unified_diff_snippet
+from archcode.tools.file_io import Document, FileTool, commit, normalize
+
+from archcode.tools.base import ToolResult, unified_diff_snippet
 
 
-class EditFile(Tool):
+class EditFile(FileTool):
     name = "EditFile"
-    description = "Replace an exact string in a file. The old_string must appear exactly once in the file."
+    description = "Read the target lines first, then replace an exact string. The old_string must appear exactly once in the file."
     category = "write"
 
     class Params(BaseModel):
         file_path: str = Field(description="Path to the file to edit")
-        old_string: str = Field(description="The exact string to find and replace (must be unique in file)")
+        old_string: str = Field(min_length=1, description="The exact string to find and replace (must be unique in file)")
         new_string: str = Field(description="The replacement string")
 
     params_model = Params
 
-    def __init__(self, work_dir: Path) -> None:
-        self._work_dir = work_dir
-
-    async def execute(self, params: Params) -> ToolResult:
-        path = self._work_dir / params.file_path
-        if not path.exists():
-            return ToolResult(output=f"Error: file not found: {params.file_path}", is_error=True)
-        try:
-            content = path.read_text(encoding="utf-8")
-        except Exception as e:
-            return ToolResult(output=f"Error reading file: {e}", is_error=True)
-        count = content.count(params.old_string)
-        if count == 0:
-            return ToolResult(output="Error: old_string not found in file", is_error=True)
-        if count > 1:
-            return ToolResult(
-                output=f"Error: old_string found {count} times, must be unique",
-                is_error=True,
-            )
-        new_content = content.replace(params.old_string, params.new_string, 1)
-        try:
-            path.write_text(new_content, encoding="utf-8")
-        except Exception as e:
-            return ToolResult(output=f"Error writing file: {e}", is_error=True)
-        return ToolResult(
-            output=f"Successfully edited {params.file_path}\n\n{unified_diff_snippet(content, new_content)}"
-        )
+    def change(self, path, old, params):
+        target = normalize(params.old_string)
+        replacement = normalize(params.new_string)
+        text = old.text
+        start = text.find(target)
+        if start < 0:
+            raise ValueError("old_string not found in file. ReadFile again with surrounding lines.")
+        pos = text.find(target, start + 1)
+        if pos >= 0:
+            count = 1
+            candidates = [start]
+            while pos >= 0:
+                count += 1
+                if len(candidates) < 5:
+                    candidates.append(pos)
+                pos = text.find(target, pos + 1)
+            lines = [str(text.count("\n", 0, i) + 1) for i in candidates]
+            excerpts = [text[max(0, i-24):i+40] for i in candidates]
+            raise ValueError(f"old_string found {count} times at lines {', '.join(lines)} "
+                             f"(up to 5 shown): {excerpts!r}. ReadFile and include more surrounding context.")
+        end = start + len(target)
+        seen = self.state.require(path, old.version, start, end)
+        if target == replacement:
+            return ToolResult("Unchanged; no write needed.")
+        new = Document.decode(old.replace(start, end, replacement))
+        diff = unified_diff_snippet(text, new.text)
+        line = text.count("\n", 0, start) + 1
+        new.stamp = commit(path, old, new.raw)
+        if seen.covers(0, len(text)):
+            self.state.record(path, new.version, 0, len(new.text))
+        else:
+            self.state.record(path, new.version, start, start + len(replacement))
+        return ToolResult(f"Successfully edited {params.file_path} at line {line}\n\n{diff}")

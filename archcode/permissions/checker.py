@@ -11,6 +11,7 @@ effect="deny" 时，Agent 把 reason 包装进 ToolResult 返回给 LLM，
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from archcode.permissions.dangerous import DangerousCommandDetector, is_safe_command
@@ -24,8 +25,8 @@ _CONTENT_FIELDS: dict[str, str] = {
     "ReadFile": "file_path",
     "WriteFile": "file_path",
     "EditFile": "file_path",
-    "Glob": "pattern",
-    "Grep": "pattern",
+    "Glob": "path",
+    "Grep": "path",
 }
 
 
@@ -34,7 +35,7 @@ def extract_content(tool_name: str, arguments: dict[str, Any]) -> str:
     field = _CONTENT_FIELDS.get(tool_name)
     if field is None:
         return ""
-    return str(arguments.get(field, ""))
+    return str(arguments.get(field, "." if tool_name in ("Grep", "Glob") else ""))
 
 
 # ---------------------------------------------------------------------------
@@ -105,7 +106,13 @@ class PermissionChecker:
         if tool_name == "AskUserQuestion":
             return Decision(effect="ask", reason="AskUserQuestion: 需要用户选择")
 
-        # ── Layer 1: Plan 模式专用路径 ─────────────────────────────
+        if tool_name in ("Grep", "Glob"):
+            content = content or "."
+        if category in ("read", "write") and content and self.sandbox is not None:
+            ok, reason = self.sandbox.check(content, read_result=tool_name == "ReadFile")
+            if not ok:
+                return Decision(effect="deny", reason=f"路径沙箱拦截: {reason}")
+
         if self.mode == PermissionMode.PLAN:
             return self._check_plan_mode(tool_name, category, content)
 
@@ -119,15 +126,6 @@ class PermissionChecker:
                 return Decision(
                     effect="deny",
                     reason=f"危险命令拦截: {reason}",
-                )
-
-        # ── Layer 2: 路径沙箱 ─────────────────────────────────────
-        if category in ("read", "write") and content and self.sandbox is not None:
-            ok, reason = self.sandbox.check(content)
-            if not ok:
-                return Decision(
-                    effect="deny",
-                    reason=f"路径沙箱拦截: {reason}",
                 )
 
         # ── Layer 3: 规则引擎（暂未实现，留位） ──────────────────────
@@ -169,10 +167,6 @@ class PermissionChecker:
 
         # 只读工具放行
         if category == "read":
-            if self.sandbox is not None and content:
-                ok, reason = self.sandbox.check(content)
-                if not ok:
-                    return Decision(effect="deny", reason=f"Plan mode + 沙箱: {reason}")
             return Decision(effect="allow", reason="Plan mode: 只读放行")
 
         # 写/命令 走默认 ask（让用户确认）—— 不在这里 deny
@@ -183,15 +177,10 @@ class PermissionChecker:
 
     def _is_plan_file(self, target_path: str) -> bool:
         """判断目标路径是否是当前 plan 文件。"""
-        import os
-
         if not self.plan_file_path or not target_path:
-            return ".archcode/plans/" in target_path
+            return False
         try:
-            if os.path.abspath(target_path) == os.path.abspath(self.plan_file_path):
-                return True
-        except Exception:
-            pass
-        if os.path.basename(target_path) == os.path.basename(self.plan_file_path):
-            return True
-        return ".archcode/plans/" in target_path
+            root = self.sandbox.project_root if self.sandbox else Path.cwd()
+            return (root / Path(target_path).expanduser()).resolve() == (root / self.plan_file_path).resolve()
+        except (OSError, ValueError, RuntimeError):
+            return False

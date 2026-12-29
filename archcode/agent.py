@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import time
 from contextlib import aclosing
 from copy import copy
@@ -38,6 +39,9 @@ from archcode.memory import (
 from archcode.prompts import append_project_instructions, build_plan_mode_reminder
 from archcode.paths import project_data_dir
 from archcode.tools.base import MAX_OUTPUT_CHARS, ToolResult
+from archcode.tools import Bash, Glob, Grep
+from archcode.tools.file_io import FileTool
+from archcode.tools.file_state import FileState
 from archcode.tools.registry import ToolRegistry
 
 # 压缩模块:可选依赖,没启用压缩时所有 hook 都跳过
@@ -431,6 +435,7 @@ class Agent:
         self._system_prompt = system_prompt
         self._plan_mode = False
         self._plan_path: Path | None = None
+        self._file_state = FileState()
         self._tool_registry = tool_registry
         self._permission_checker = permission_checker
         self._max_iterations = max_iterations
@@ -522,6 +527,9 @@ class Agent:
             if self._permission_checker is not None:
                 self._permission_checker.mode = PermissionMode.DEFAULT
                 self._permission_checker.plan_file_path = ""
+        sandbox = getattr(self._permission_checker, "sandbox", None)
+        if sandbox is not None:
+            sandbox.plan_target = self._plan_path.resolve() if on else None
 
     @property
     def memory_manager(self) -> MemoryManager | None:
@@ -819,6 +827,19 @@ class Agent:
             )
             return
         normalized_args = params.model_dump(exclude_none=True)
+        sandbox = getattr(self._permission_checker, "sandbox", None)
+        if sandbox is not None:
+            sandbox.result_dir = self._session_dir.resolve() if self._session_dir else None
+        if isinstance(tool, (FileTool, Glob, Grep)):
+            tool = copy(tool)
+            if sandbox is not None:
+                tool.sandbox = sandbox
+            if isinstance(tool, FileTool):
+                self._file_state.bind(getattr(self, "_current_conversation", None))
+                tool.state = self._file_state
+                if self._current_conversation is not None:
+                    tool.pending_id = tc.tool_id
+                tool.page_limit = min(MAX_OUTPUT_CHARS, getattr(self._compression, "single_char_limit", MAX_OUTPUT_CHARS))
 
         # ── 权限判定：5 层检查;Skill 专属工具走专用路径(0.5);用 normalized_args ──
         if self._permission_checker is not None:
@@ -951,7 +972,12 @@ class Agent:
 
         # ── 执行工具(§18.8 步骤 11) ──
         try:
-            result = await tool.execute(params)
+            if self._abort_event.is_set():
+                result = ToolResult("Cancelled before execution", is_error=True)
+            elif isinstance(tool, Bash):
+                result = await tool.execute(params, abort=self._abort_event)
+            else:
+                result = await tool.execute(params)
         except ValidationError as e:
             result = ToolResult(output=f"Error: invalid arguments: {e}", is_error=True)
         except Exception as e:
@@ -968,10 +994,9 @@ class Agent:
             )
             await self._hook_engine.observe(hook_event, hook_ctx)
 
-        # 截断/落盘:先落盘(>50K 全文存磁盘可恢复),再硬截断(>10K 有损)
-        # 顺序关键 —— 落盘必须在截断之前,>50K 的全文才能完整存下来
+        # Either threshold may require persistence before truncation.
         original = result
-        result = self._maybe_persist_or_truncate(tc.tool_id, result)
+        result = self._maybe_persist_or_truncate(tc.tool_id, result, tail=tc.tool_name == "Bash")
         if result is not original and len(result.output) < len(original.output):
             if observe := getattr(self, "_web_compression", None):
                 observe("layer1", 1)
@@ -992,12 +1017,11 @@ class Agent:
         yield result, time.monotonic() - start, False
 
     def _record_recovery_data(
-        self, tool: ToolResult | None, tc: ToolCallComplete, result: ToolResult
+        self, tool: Any, tc: ToolCallComplete, result: ToolResult
     ) -> None:
         """Record file reads + skill invocations for the recovery attachment.
 
-        File reads are recorded only for ``category == "read"`` tools (matches the
-        safety model: Bash / Write don't get recorded as context to recover).
+        File tools record authorized reads or invalidate the old text after a write.
         Skill invocations are recorded for ``recovery_kind == "skill"`` tools
         (LoadSkill), using the rendered prompt from the activation set.
 
@@ -1009,17 +1033,17 @@ class Agent:
         tool_def = self._tool_registry.get(tc.tool_name)
         if tool_def is None:
             return
-        category = getattr(tool_def, "category", "read")
         args = tc.arguments or {}
-        path = args.get("file_path") or args.get("path")
-        if isinstance(path, str) and path:
-            if tc.tool_name in ("ReadFile", "WriteFile", "EditFile"):
-                target = (self._work_dir or Path.cwd()) / path
-                self._recovery_state.track_file(target, tc.tool_name, result.output)
-            elif category == "read" and "path" in args:
-                self._recovery_state.record_file_read(path, result.output)
         recovery_kind = getattr(tool_def, "recovery_kind", None)
         recovery_key = getattr(tool_def, "recovery_key_arg", None)
+        if recovery_kind == "file" and isinstance(tool, FileTool):
+            path = args.get(recovery_key)
+            if isinstance(path, str) and path and not result.output.startswith("Unchanged;"):
+                try:
+                    target = tool.sandbox.target(path, read_result=tc.tool_name == "ReadFile")
+                    self._recovery_state.track_file(target, tc.tool_name, result.output)
+                except (OSError, RuntimeError, ValueError):
+                    log.warning("Could not record file recovery metadata")
         if recovery_kind == "skill" and isinstance(args.get(recovery_key or ""), str):
             skill_name = args[recovery_key]
             rendered = self.active_skills.get(skill_name) or result.output
@@ -1041,41 +1065,40 @@ class Agent:
         return ToolResult(
             output=(
                 f"{kept}\n\n"
-                f"[TRUNCATED: shown {MAX_OUTPUT_CHARS:,}, full {full_size:,} chars]"
+                f"[TRUNCATED: shown {MAX_OUTPUT_CHARS:,}, full {full_size:,} chars; full output not saved]"
             ),
             is_error=result.is_error,
         )
 
     def _maybe_persist_or_truncate(
-        self, tool_use_id: str, result: ToolResult
+        self, tool_use_id: str, result: ToolResult, *, tail: bool = False
     ) -> ToolResult:
-        """工具结果先落盘、再硬截断 的顺序。
-
-        - len > SINGLE_RESULT_CHAR_LIMIT (50K) → 全文写磁盘,inline 换 preview,
-          可恢复。落盘检查在截断之前,所以 >50K 的全文能完整存下来。
-        - 否则交给 _truncate_tool_result:10K-50K 硬截断(有损),≤10K 原样。
-
-        落盘后同步登记进 ``_replacement_state``,Layer 1 的三个 Pass 就会跳过
-        这条 id —— 避免把已经换成 preview 的结果再 snip 掉、丢掉文件指针。
-
-        ``_session_dir`` 为 None(compression 关闭)时退化为只截断。
-        """
+        """Persist before either the configured limit or the inline limit cuts output."""
         content = result.output
-        if (
-            len(content) > getattr(self._compression, "single_char_limit", SINGLE_RESULT_CHAR_LIMIT)
-            and self._session_dir is not None
-        ):
-            preview_chars = getattr(self._compression, "preview_chars", 2000)
+        limit = getattr(self._compression, "single_char_limit", SINGLE_RESULT_CHAR_LIMIT)
+        if self._session_dir and len(content) > min(limit, MAX_OUTPUT_CHARS):
+            # Avoid copying recognizable credentials to a full-output file.
+            if re.search(r"(?i)bearer\s+\S{8,}|sk-[\w.-]{12,}|-----BEGIN [\w ]*PRIVATE KEY-----|"
+                         r"""(?:api[_-]?key|password|token|secret)["']?\s*[:=]\s*["']?[\w./+-]{8,}""",
+                         content):
+                return ToolResult("[TRUNCATED: possible credentials; full output not saved. "
+                                  "Request a narrower, redacted result.]", result.is_error)
             try:
                 fp = store_result(tool_use_id, content, self._session_dir)
             except (ValueError, OSError):
-                return self._truncate_tool_result(result)
-            self._replacement_state.replacements[tool_use_id] = str(fp)
-            self._replacement_state.seen_ids.add(tool_use_id)
-            return ToolResult(
-                output=make_persisted_preview(content, tool_use_id, fp, preview_chars=preview_chars),
-                is_error=result.is_error,
-            )
+                pass
+            else:
+                self._replacement_state.replacements[tool_use_id] = str(fp)
+                self._replacement_state.seen_ids.add(tool_use_id)
+                preview = min(MAX_OUTPUT_CHARS - 512, max(1, getattr(self._compression, "preview_chars", 2000)))
+                return ToolResult(
+                    make_persisted_preview(content, tool_use_id, fp, preview, tail=tail),
+                    is_error=result.is_error,
+                )
+        if tail and len(content) > MAX_OUTPUT_CHARS:
+            half = MAX_OUTPUT_CHARS // 2
+            return ToolResult(content[:half] + "\n[TRUNCATED: full output not saved]\n" +
+                              content[-half:], result.is_error)
         return self._truncate_tool_result(result)
 
     async def _execute_batch_parallel(
@@ -1126,6 +1149,7 @@ class Agent:
             raise ValueError("Invalid session ID for tool results")
         directory = self._tool_result_root / f"session-{session_id}"
         if self._session_dir != directory:
+            self._file_state = FileState()
             self._session_dir = directory
             self._replacement_state = ContentReplacementState()
             self._recovery_state = RecoveryState()
@@ -1291,6 +1315,8 @@ class Agent:
                             old_result_snip_chars=self._compression.old_result_snip_chars,
                             keep_recent_turns=self._compression.keep_recent_turns,
                         )
+                        if any(record.reason == "stale" for record in replacements):
+                            self._file_state.reads.clear()
                         observe = getattr(self, "_web_compression", None)
                         if replacements and observe:
                             observe("layer1", len(replacements))
@@ -1391,6 +1417,7 @@ class Agent:
                 # ``result_collector`` 在 force-compact 重试成功后会被替换为新收集器
                 # 这样下游 (record_usage_anchor / add_assistant_message) 读的就是
                 # 重试那次的 response。
+                self._file_state.accept_pages(conversation)
                 result_collector = StreamCollector(emit_tool_uses=False)
 
                 try:

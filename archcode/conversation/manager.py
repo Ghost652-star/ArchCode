@@ -20,6 +20,7 @@ class ConversationManager:
     """对话历史管理器。"""
 
     history: list[Message] = field(default_factory=list)
+    file_epoch: object = field(default_factory=object, init=False, compare=False, repr=False)
     baseline_tokens: int = field(default=0, init=False)
     anchor_count: int = field(default=0, init=False)
     _session: "Session | None" = field(default=None, init=False, repr=False)
@@ -212,6 +213,7 @@ class ConversationManager:
         return 0
 
     def clear(self) -> None:
+        self.file_epoch = object()
         self.history.clear()
         self.baseline_tokens = 0
         self.anchor_count = 0
@@ -243,6 +245,7 @@ class ConversationManager:
 
         下一次 ``record_usage_anchor`` 会基于新 history 重新锚定。
         """
+        self.file_epoch = object()
         self.history = list(new_messages)
         self.baseline_tokens = 0
         self.anchor_count = 0

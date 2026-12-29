@@ -7,6 +7,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from archcode.permissions.sandbox import PathSandbox
 from archcode.tools.base import SKIP_DIRS, Tool, ToolResult
 
 
@@ -25,9 +26,16 @@ class Grep(Tool):
 
     def __init__(self, work_dir: Path) -> None:
         self._work_dir = work_dir
+        self.sandbox = PathSandbox(str(work_dir))
 
     async def execute(self, params: Params) -> ToolResult:
-        base = self._work_dir / params.path
+        try:
+            base = self.sandbox.target(params.path)
+            pattern = params.include
+            if Path(pattern).anchor or ".." in Path(pattern).parts:
+                raise ValueError("Use a relative search pattern within the selected directory")
+        except (OSError, ValueError, RuntimeError) as exc:
+            return ToolResult(f"Error: {exc}", is_error=True)
         if not base.exists():
             return ToolResult(output=f"Error: path not found: {params.path}", is_error=True)
         try:
@@ -39,7 +47,7 @@ class Grep(Tool):
             glob_pattern = "**/" + glob_pattern
         results: list[str] = []
         for file_path in sorted(base.glob(glob_pattern)):
-            if not file_path.is_file():
+            if not self.sandbox.check(str(file_path))[0] or not file_path.is_file():
                 continue
             if any(part in SKIP_DIRS for part in file_path.parts):
                 continue

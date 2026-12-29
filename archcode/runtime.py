@@ -193,13 +193,37 @@ def build_child_agent(
     from copy import deepcopy
     from uuid import uuid4
 
+    root = work_dir if work_dir is not None else parent._work_dir
+    if registry is not None and root is not None:
+        from archcode.tools.registry import ToolRegistry
+        from archcode.tools.file_state import FileState
+        from archcode.tools.file_io import FileTool
+        from archcode.tools import Bash, Glob, Grep
+
+        # Filtering retains references to parent tools. Never mutate those instances.
+        scoped = ToolRegistry()
+        state = FileState()
+        for tool in registry.list_tools():
+            name = tool.name
+            if isinstance(tool, FileTool):
+                tool = type(tool)(Path(root), state=state)
+            elif isinstance(tool, (Bash, Glob, Grep)):
+                tool = type(tool)(Path(root))
+            elif isinstance(tool, ToolSearchTool):
+                tool = ToolSearchTool(scoped, protocol=client.protocol)
+            scoped.register(tool, registry.owner_of(name))
+            if not registry.is_enabled(name):
+                scoped.disable(name)
+            if registry.is_discovered(name):
+                scoped.mark_discovered(name)
+        registry = scoped
     child = Agent(
         client=client,
         system_prompt=system_prompt,
         tool_registry=registry,
         permission_checker=checker,
         max_iterations=max_iterations,
-        work_dir=work_dir if work_dir is not None else parent._work_dir,
+        work_dir=root,
         compression=getattr(parent, "_compression", None),
         max_output_tokens=getattr(parent, "_max_output_tokens", None) if client is parent._client else None,
         tool_result_namespace=uuid4().hex,

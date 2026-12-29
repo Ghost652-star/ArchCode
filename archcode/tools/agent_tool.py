@@ -59,6 +59,10 @@ class _TeammateChecker:
         self._me = teammate_name
 
     @property
+    def sandbox(self):
+        return self._inner.sandbox
+
+    @property
     def mode(self) -> PermissionMode:
         return self._inner.mode
 
@@ -183,6 +187,10 @@ class _SubAgentChecker:
 
     def __init__(self, inner: PermissionChecker) -> None:
         self._inner = inner
+
+    @property
+    def sandbox(self):
+        return self._inner.sandbox
 
     @property
     def mode(self) -> PermissionMode:

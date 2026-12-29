@@ -55,10 +55,12 @@ def create_default_registry(work_dir) -> ToolRegistry:
     # 局部导入:skills.tools 依赖本包的 base,顶层导入会循环
     from archcode.skills.tools import LoadSkillTool
 
+    from archcode.tools.file_state import FileState
+    state = FileState()
     registry = ToolRegistry()
-    registry.register(ReadFile(work_dir=work_dir))
-    registry.register(WriteFile(work_dir=work_dir))
-    registry.register(EditFile(work_dir=work_dir))
+    registry.register(ReadFile(work_dir=work_dir, state=state))
+    registry.register(WriteFile(work_dir=work_dir, state=state))
+    registry.register(EditFile(work_dir=work_dir, state=state))
     registry.register(Bash(work_dir=work_dir))
     registry.register(Glob(work_dir=work_dir))
     registry.register(Grep(work_dir=work_dir))

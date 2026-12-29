@@ -28,6 +28,8 @@ class PathSandbox:
         extra_allowed: list[str] | None = None,
     ) -> None:
         root = Path(project_root).resolve()
+        self.result_dir: Path | None = None
+        self.plan_target: Path | None = None
         self._allowed_roots: list[Path] = [
             root,
             Path(tempfile.gettempdir()).resolve(),
@@ -40,37 +42,24 @@ class PathSandbox:
     def project_root(self) -> Path:
         return self._allowed_roots[0]
 
-    def check(self, path: str) -> tuple[bool, str]:
-        """检查 path 是否在沙箱范围内。
-
-        返回 (ok, reason)。ok=True 表示放行，ok=False 时 reason 携带拦截原因。
-        """
+    def target(self, path: str, *, read_result: bool = False) -> Path:
+        """Resolve existing ancestors (including links) and normalize missing suffixes."""
         p = Path(path).expanduser()
         if not p.is_absolute():
             p = self.project_root / p
-        abs_path = p.absolute()
+        resolved = p.resolve()
+        if resolved == self.plan_target:
+            return resolved
+        if (read_result and self.result_dir is not None and resolved.parent == self.result_dir
+                and resolved.suffix == ".txt" and resolved.is_file()):
+            return resolved
+        if not any(resolved.is_relative_to(root) for root in self._allowed_roots):
+            raise ValueError(f"路径 {path} 超出沙箱范围")
+        return resolved
 
+    def check(self, path: str, *, read_result: bool = False) -> tuple[bool, str]:
         try:
-            real_path = abs_path.resolve(strict=True)
-        except OSError:
-            # 路径不存在 → 找到最近的已存在祖先，解析后再拼接剩余部分
-            ancestor = abs_path
-            while not ancestor.exists():
-                parent = ancestor.parent
-                if parent == ancestor:
-                    return False, f"无法解析路径: {path}"
-                ancestor = parent
-            try:
-                resolved_ancestor = ancestor.resolve(strict=True)
-            except OSError:
-                return False, f"无法解析路径: {path}"
-            real_path = resolved_ancestor / abs_path.relative_to(ancestor)
-
-        for root in self._allowed_roots:
-            try:
-                real_path.relative_to(root)
-                return True, ""
-            except ValueError:
-                continue
-
-        return False, f"路径 {path} 超出沙箱范围"
+            self.target(path, read_result=read_result)
+            return True, ""
+        except (OSError, ValueError, RuntimeError) as exc:
+            return False, str(exc)

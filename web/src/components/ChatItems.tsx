@@ -547,6 +547,7 @@ function toolSummary(item: Extract<Item, { kind: 'tool' }>): string {
       const query = s(a.pattern) + (a.path ? ' · ' + s(a.path) : '')
       if (!item.output || item.isError || item.running) return query
       if (['No matches found.', 'No files matched the pattern.'].includes(item.output)) return query + ' · 无匹配'
+      if (item.output.startsWith('<persisted-output>')) return query + ' · 已保存完整结果'
       const count = item.output.trimEnd().split('\n').length
       return query + ' · ' + count + (item.toolName === 'Grep' ? ' 行结果' : ' 个文件')
     }
@@ -574,6 +575,9 @@ function readRange(item: Extract<Item, { kind: 'tool' }>) {
   const start = Number(item.args.offset ?? 0) + 1
   if (item.isError || !Number.isFinite(start)) return ''
   if (item.running) return ' · 从第 ' + start + ' 行'
+  const page = item.output.split('\n').pop()?.match(/^\[Lines ([\d-]+) of (\d+); full file read: (True|False)\]/)
+  if (page) return ' · ' + page[1].replace('-', '–') + ' / ' + page[2] + ' 行' +
+    (page[3] === 'False' ? ' · 部分读取' : '')
   const first = /^(\d+)\t/.exec(item.output)
   if (!first) return ''
   const end = item.output.slice(item.output.lastIndexOf('\n') + 1).match(/^(\d+)\t/)

@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from pydantic import BaseModel, Field
 
-from archcode.tools.base import Tool, ToolResult, unified_diff_snippet
+from archcode.tools.file_io import Document, FileTool, commit, normalize
+
+from archcode.tools.base import ToolResult, unified_diff_snippet
 
 
-class WriteFile(Tool):
+class WriteFile(FileTool):
     name = "WriteFile"
-    description = "Write content to a file, creating parent directories if needed. Overwrites existing files."
+    description = "Write content to a file, creating parent directories if needed. Read the entire current file before overwriting. Prefer EditFile for local edits."
     category = "write"
 
     class Params(BaseModel):
@@ -20,24 +20,17 @@ class WriteFile(Tool):
 
     params_model = Params
 
-    def __init__(self, work_dir: Path) -> None:
-        self._work_dir = work_dir
-
-    async def execute(self, params: Params) -> ToolResult:
-        path = self._work_dir / params.file_path
-        old_content = ""
-        if path.exists():
-            try:
-                old_content = path.read_text(encoding="utf-8")
-            except Exception:
-                old_content = ""  # 旧内容读不出(二进制/编码问题)时不阻塞写入
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(params.content, encoding="utf-8")
-        except Exception as e:
-            return ToolResult(output=f"Error writing file: {e}", is_error=True)
-        diff = unified_diff_snippet(old_content, params.content)
-        output = f"Successfully wrote to {params.file_path}"
-        if diff:
-            output += f"\n\n{diff}"
-        return ToolResult(output=output)
+    def change(self, path, old, params):
+        text = normalize(params.content)
+        if old is not None:
+            self.state.require(path, old.version, 0, len(old.text))
+            if text == old.text:
+                return ToolResult("Unchanged; no write needed.")
+            data = old.encode(text.replace("\n", old.newline))
+        else:
+            data = text.encode()
+        new = Document.decode(data)
+        diff = unified_diff_snippet(old.text if old else "", new.text)
+        new.stamp = commit(path, old, data)
+        self.state.record(path, new.version, 0, len(new.text))
+        return ToolResult(f"Successfully wrote to {params.file_path}\n\n{diff}")

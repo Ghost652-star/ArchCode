@@ -6,6 +6,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
+from archcode.permissions.sandbox import PathSandbox
 from archcode.tools.base import SKIP_DIRS, Tool, ToolResult
 
 
@@ -23,16 +24,23 @@ class Glob(Tool):
 
     def __init__(self, work_dir: Path) -> None:
         self._work_dir = work_dir
+        self.sandbox = PathSandbox(str(work_dir))
 
     async def execute(self, params: Params) -> ToolResult:
-        base = self._work_dir / params.path
+        try:
+            base = self.sandbox.target(params.path)
+            pattern = params.pattern
+            if Path(pattern).anchor or ".." in Path(pattern).parts:
+                raise ValueError("Use a relative search pattern within the selected directory")
+        except (OSError, ValueError, RuntimeError) as exc:
+            return ToolResult(f"Error: {exc}", is_error=True)
         if not base.exists():
             return ToolResult(output=f"Error: path not found: {params.path}", is_error=True)
         try:
             matches = sorted(
                 p.relative_to(base).as_posix()
                 for p in base.glob(params.pattern)
-                if p.is_file() and not any(part in SKIP_DIRS for part in p.parts)
+                if self.sandbox.check(str(p))[0] and p.is_file() and not any(part in SKIP_DIRS for part in p.parts)
             )
         except Exception as e:
             return ToolResult(output=f"Error: {e}", is_error=True)

@@ -57,7 +57,7 @@ class Observations:
             self.tools[event.tool_id] = (event.arguments or {}).get("file_path")
         elif isinstance(event, ToolResultEvent):
             path = self.tools.pop(event.tool_id, None)
-            if path and not event.is_error:
+            if path and not event.is_error and not event.output.startswith("Unchanged;"):
                 self.file(path, "read" if event.tool_name == "ReadFile" else "write")
         elif isinstance(event, CompactStarted) and not self.compact:
             self.compression(event.mode)

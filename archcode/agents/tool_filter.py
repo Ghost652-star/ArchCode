@@ -101,6 +101,11 @@ def resolve_agent_tools(
         filtered.register(tool)
     for tool in rest.values():
         filtered.register(tool)
+    for tool in filtered.list_tools():
+        if not parent_registry.is_enabled(tool.name):
+            filtered.disable(tool.name)
+        if parent_registry.is_discovered(tool.name):
+            filtered.mark_discovered(tool.name)
     return filtered
 
 
@@ -130,4 +135,9 @@ def filter_registry_by_allowlist(
     for tool in all_tools.values():
         if getattr(tool, "is_system_tool", False) and filtered.get(tool.name) is None:
             filtered.register(tool)
+    for tool in filtered.list_tools():
+        if not parent_registry.is_enabled(tool.name):
+            filtered.disable(tool.name)
+        if parent_registry.is_discovered(tool.name):
+            filtered.mark_discovered(tool.name)
     return filtered

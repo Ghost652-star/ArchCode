@@ -105,11 +105,11 @@ def persist_tool_result(
     session_dir.mkdir(parents=True, exist_ok=True)
     file_path = session_dir / f"{tool_use_id}.txt"
     try:
-        fd = os.open(str(file_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+        fd = os.open(str(file_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         return None
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(content)
     except Exception:
         # 写入失败就清掉半成品,别留垃圾
@@ -131,7 +131,7 @@ def store_result(tool_use_id: str, content: str, session_dir: Path) -> Path:
     existing = session_dir / f"{tool_use_id}.txt"
     if not existing.is_symlink() and existing.is_file():
         with existing.open("r", encoding="utf-8", newline="") as stream:
-            if stream.read(len(content) * 2 + 1) == content.replace("\n", os.linesep):
+            if stream.read(len(content) + 1) == content:
                 return existing
     path = persist_tool_result(uuid4().hex, content, session_dir)
     if path is None:
@@ -144,6 +144,7 @@ def make_persisted_preview(
     tool_use_id: str,
     persisted_path: Path,
     preview_chars: int = PREVIEW_CHARS,
+    *, tail: bool = False,
 ) -> str:
     """生成落盘后的 preview 字符串。
 
@@ -164,12 +165,15 @@ def make_persisted_preview(
     total_chars = len(content)
     snippet = content[:preview_chars]
     truncated = total_chars > preview_chars
+    if truncated and tail:
+        half = max(1, preview_chars // 2)
+        snippet = content[:half] + "\n... [middle omitted] ...\n" + content[-half:]
 
     parts = [
         "<persisted-output>",
         f"tool_use_id: {tool_use_id}",
         f"file: {persisted_path}",
-        f"preview (first {preview_chars} chars of {total_chars}):",
+        f"preview ({'head/tail' if tail else 'first'} {preview_chars} chars of {total_chars}):",
         "",
         snippet,
     ]

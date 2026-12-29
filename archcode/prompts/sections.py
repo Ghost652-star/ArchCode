@@ -131,7 +131,7 @@ USING_TOOLS_SECTION = PromptSection(
 
 专用工具能用就用专用工具,不要用 Bash 绕:
 - 读文件用 ReadFile,不用 cat/head/tail/sed
-- 编辑用 EditFile,不用 sed/awk
+- 编辑用 EditFile,不用 sed/awk。先读取目标片段，看到结果后再发起修改。覆盖已有文件前须用 ReadFile 读完当前版本，部分读取按提示续读。版本冲突时先重读并保留已有修改。
 - 写文件用 WriteFile,不用 echo/cat heredoc
 - 找文件用 Glob,不用 find/ls
 - 搜内容用 Grep,不用 grep/rg
