@@ -590,6 +590,8 @@ function ToolCallRow({ item, pin }: {
 }) {
   const [choice, setExpanded] = useState<boolean>()
   const expanded = choice ?? item.isError
+  const launched = !item.isError && ['Agent', 'LoadSkill'].includes(item.toolName)
+    && /Task ID:\s*[a-f0-9]{8}/i.test(item.output ?? '')
   const summary = item.toolName.startsWith('mcp_') ? '' : toolSummary(item)
   // 文件修改类工具:output 自带统一 diff 段,展开时用 DiffBlock 渲染
   const showDiff = item.toolName === 'EditFile' || item.toolName === 'WriteFile'
@@ -660,6 +662,7 @@ function ToolCallRow({ item, pin }: {
         )}
         {item.isError ? <span className={styles.toolErrorDot}>失败</span> :
           item.running ? <span className={styles.toolStatus} data-state="running"><span className={styles.toolSpinner} />运行中</span> :
+          launched ? <span className={styles.toolStatus}>已启动</span> :
           (item.elapsed != null || item.output) &&
           <span className={styles.toolStatus} data-state="completed"><Check size={13} aria-hidden />完成</span>}
         {item.elapsed !== undefined && item.elapsed > 0 && (

@@ -14,6 +14,7 @@ is_fork 内存标记 + caller 拦截是防递归兜底(§5.5)——主手段是�
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -50,13 +51,19 @@ class AgentToolParams(BaseModel):
 
 class _TeammateChecker:
     """队员权限检查(§5.5 冒泡):ask 决策不静默拒——转结构化消息发 lead 邮箱,
-    返回拒绝 + 指路文案(lead 批准后队员权限模式更新,队员重试)。"""
+    本次操作仍拒绝，通知不代表授权。"""
 
     def __init__(self, inner: Any, manager: Any, team_name: str, teammate_name: str) -> None:
         self._inner = inner
         self._manager = manager
         self._team = team_name
         self._me = teammate_name
+
+    def with_sandbox(self, sandbox):
+        from copy import copy
+        wrapper = copy(self)
+        wrapper._inner = self._inner.with_sandbox(sandbox)
+        return wrapper
 
     @property
     def sandbox(self):
@@ -82,7 +89,8 @@ class _TeammateChecker:
         self, tool_name: str, category: str, arguments: dict[str, Any] | None = None
     ) -> Decision:
         decision = self._inner.check(tool_name, category, arguments)
-        if getattr(decision, "behavior", None) == "ask" or getattr(decision, "action", "") == "ask":
+        if decision.effect == "ask":
+            from archcode.logctx import get_task_id
             try:
                 self._manager.deliver(
                     self._team,
@@ -91,12 +99,14 @@ class _TeammateChecker:
                         from_name=self._me,
                         to_name="lead",
                         message_type="permission_request",
-                        content=f"队员 {self._me} 请求权限: {tool_name} {arguments or {}}",
+                        content=f"队员 {self._me} 请求权限: {tool_name}（任务 {get_task_id() or self._me}），请按正常权限流程处理",
                         summary=f"{self._me} 请求 {tool_name} 权限",
                     ),
                 )
-            except Exception:  # 消息失败不影响拒绝主路径
-                pass
+            except Exception:
+                log.warning("Team permission notification failed")
+                return Decision(effect="deny", reason="需要用户确认，未能通知负责人")
+            return Decision(effect="deny", reason="本次操作已拒绝，已通知负责人协助处理")
         return decision
 
 
@@ -136,7 +146,7 @@ class _TeammateRunner:
                         from_name=self._me,
                         to_name="lead",
                         message_type="text",
-                        content=f"队员 {self._me} 已空闲(本轮工作完成)",
+                        content=f"队员 {self._me} 已空闲(本轮执行结束)",
                         summary=f"{self._me} 空闲",
                     ),
                 )
@@ -159,27 +169,42 @@ class _TeammateRunner:
             log.warning("transcript 落盘失败(%s): %s", self._me, e)
 
 
+async def _finish_worktree(manager, wt):
+    try:
+        cleanup = await manager.auto_cleanup(wt.name, wt.head_commit)
+        if not cleanup.get("kept"):
+            return ""
+        return f"[Worktree 保留在 {cleanup['path']}，分支 {cleanup['branch']}]"
+    except Exception:
+        log.warning("Worktree cleanup failed: %s", wt.name)
+        return f"[Worktree 待检查 {wt.path}，分支 {getattr(wt, 'branch', wt.name)}]"
+
+
 class _WorktreeBgRunner:
-    """后台任务的 worktree 收尾包装(worktree-design §5 步骤 5/6)。
-
-    TaskManager 只要求 `run_to_completion(task) -> str`——包装对象在跑完后
-    auto_cleanup 验货,保留时把路径/分支追加进结果,主 agent 据此 review/合并。
-    子 agent 崩溃则不收尾,孤儿由后台清理兜底(§6.2)。
-    """
-
-    def __init__(self, runner: Any, manager: Any, wt: Any) -> None:
+    """Own a temporary checkout from handoff through every terminal path."""
+    def __init__(self, runner, manager, wt):
         self._runner = runner
+        self.agent = runner.agent
         self._manager = manager
         self._wt = wt
+        self.worktree_note = ""
 
     async def run_to_completion(self, task: str) -> str:
-        result = await self._runner.run_to_completion(task)
-        cleanup = await self._manager.auto_cleanup(self._wt.name, self._wt.head_commit)
-        if cleanup.get("kept"):
-            result = (result or "") + (
-                f"\n[Worktree 保留在 {cleanup['path']}，分支 {cleanup['branch']}]"
-            )
-        return result
+        try:
+            result = await self._runner.run_to_completion(task)
+        finally:
+            self.total_input_tokens = self._runner.total_input_tokens
+            self.total_output_tokens = self._runner.total_output_tokens
+            progress = getattr(self.agent, "_progress_recorder", None)
+            if progress and progress.bg:
+                progress.bg.phase = "finalizing"
+            cleanup = asyncio.create_task(_finish_worktree(self._manager, self._wt))
+            try:
+                self.worktree_note = await asyncio.shield(cleanup)
+            except asyncio.CancelledError:
+                self.worktree_note = await cleanup
+                raise
+        return (result or "") + ("\n" + self.worktree_note if self.worktree_note else "")
 
 
 class _SubAgentChecker:
@@ -187,6 +212,12 @@ class _SubAgentChecker:
 
     def __init__(self, inner: PermissionChecker) -> None:
         self._inner = inner
+
+    def with_sandbox(self, sandbox):
+        from copy import copy
+        wrapper = copy(self)
+        wrapper._inner = self._inner.with_sandbox(sandbox)
+        return wrapper
 
     @property
     def sandbox(self):
@@ -230,7 +261,7 @@ class AgentTool(Tool):
 
     name = "Agent"
     description = (
-        "Launch a sub-agent to handle a task in an isolated context. "
+        "Delegate independent tasks with explicit boundaries, allowed edits and expected evidence. Avoid overlapping work. Use worktrees for conflicting edits. A launch is not completion. "
         "Use subagent_type to select a predefined agent type (e.g. Explore, Plan, "
         "general-purpose), or leave it empty to fork the current conversation. "
         "Fixed-role tasks with narrow tool needs → specify subagent_type; "
@@ -391,128 +422,131 @@ class AgentTool(Tool):
             except WorktreeError as e:
                 log.info("sub-agent rejected: worktree create failed: %s", e)
                 return ToolResult(f"Error: 创建 worktree 失败: {e}", is_error=True)
-            task_text = build_worktree_notice(str(parent._work_dir), wt.path) + "\n\n" + p.prompt
 
-        # selectLLM 三级优先(§3.2):params.model → definition.model → 父 client
-        client = parent._client
-        alias = p.model or (definition.model if definition.model not in ("", "inherit") else None)
-        if alias and self._llm_factory is not None:
-            sub_client = self._llm_factory(alias)  # 别名解析失败返回 None → 回落父
-            if sub_client is not None:
-                client = sub_client
-
-        # 四道防线过滤(§4.3;fork 恒后台 → 也过白名单,§8.4)
-        is_background = fork_mode or p.run_in_background or definition.background
-        registry = resolve_agent_tools(parent._tool_registry, definition, is_background)
-
-        # 队员恒后台:装机/注册/启动走 spawn 与唤醒共用的方法(§7.1/§8.2);
-        # 此分支之后全是"一次性委派"(星型)路径
-        if use_team:
-            task_id = await self._launch_teammate(
-                parent=parent,
-                team_name=p.team_name,
-                teammate_name=teammate_name,
-                agent_id=p.name or p.subagent_type or "fork",
-                definition=definition,
-                conversation=conversation,
-                wt=wt,
-                fork_style=fork_mode,
-                inject_task=not fork_mode,
-                task="" if fork_mode else task_text,
-                model_alias=p.model or "",
-                client=client,
-                resume=False,
-            )
-            return ToolResult(
-                f"队员已加入团队 {p.team_name}。\n"
-                f"队员名: {teammate_name}  Task ID: {task_id}\n"
-                f"副本: {wt.path if wt is not None else '(无)'}\n"
-                f"下一步: 用团队共享任务工具拆解任务(TaskCreate + add_blocked_by 标依赖);\n"
-                f"队员空闲时会通知你;SendMessage(to=\"{teammate_name}\") 可追加指令(§8.2 续写)。",
-            )
-
-        # 独立 checker(§10):dontAsk=矩阵全放行;非 dontAsk 的 ask→拒绝
-        # worktree 模式下 sandbox 圈定到副本目录(§5 步骤 2)
-        sandbox_root = wt.path if wt is not None else parent._work_dir
-        mode = (
-            PermissionMode.DONT_ASK
-            if definition.permission_mode == "dontAsk"
-            else PermissionMode(definition.permission_mode)
-        )
-        checker = PermissionChecker(
-            mode=mode,
-            sandbox=PathSandbox(sandbox_root) if sandbox_root else None,
-        )
-        if definition.permission_mode != "dontAsk":
-            checker = _SubAgentChecker(checker)
-
-        # 新建子 Agent(§5.1:两模式共用同一构造器,只字段值不同)
-        system_prompt = parent._system_prompt if fork_mode else definition.system_prompt
-        sub_agent = AgentTool._create_agent(
-            parent=parent,
-            client=client,
-            system_prompt=system_prompt,
-            registry=registry,
-            checker=checker,
-            max_iterations=definition.max_turns,
-            clone_replacement_state=fork_mode,  # §5.2:fork 克隆父状态保 cache 前缀
-            work_dir=sandbox_root,
-        )
-        sub_agent.is_fork = fork_mode          # 防递归兜底标记(§5.5)
-        sub_agent.parent_id = getattr(parent, "parent_id", None)
-        runner = SubAgentRunner(sub_agent, conversation, inject_task=not fork_mode)
-
-        display = p.name or p.subagent_type or "fork"
-        log.info(
-            "sub-agent spawned: type=%s mode=%s name=%s team=%s",
-            p.subagent_type or "fork",
-            "background" if is_background else "foreground",
-            display,
-            p.team_name or "-",
-        )
-
-        if is_background:
-            from archcode.agents.task_manager import ProgressRecorder
-
-            recorder = ProgressRecorder()
-            sub_agent._progress_recorder = recorder  # 实时进度(任务面板)
-            bg_agent: Any = runner
+        try:
             if wt is not None:
-                bg_agent = _WorktreeBgRunner(runner, self._worktree_manager, wt)
-            task_id = self._task_manager.launch(
-                bg_agent,
-                task="" if fork_mode else task_text,
-                name=display,
-                role=p.subagent_type or "fork",
+                task_text = build_worktree_notice(str(parent._work_dir), wt.path) + "\n\n" + p.prompt
+
+            # selectLLM 三级优先(§3.2):params.model → definition.model → 父 client
+            client = parent._client
+            alias = p.model or (definition.model if definition.model not in ("", "inherit") else None)
+            if alias and self._llm_factory is not None:
+                sub_client = self._llm_factory(alias)  # 别名解析失败返回 None → 回落父
+                if sub_client is not None:
+                    client = sub_client
+
+            # 四道防线过滤(§4.3;fork 恒后台 → 也过白名单,§8.4)
+            is_background = fork_mode or p.run_in_background or definition.background
+            registry = resolve_agent_tools(parent._tool_registry, definition, is_background)
+
+            # 队员恒后台:装机/注册/启动走 spawn 与唤醒共用的方法(§7.1/§8.2);
+            # 此分支之后全是"一次性委派"(星型)路径
+            if use_team:
+                task_id = await self._launch_teammate(
+                    parent=parent,
+                    team_name=p.team_name,
+                    teammate_name=teammate_name,
+                    agent_id=p.name or p.subagent_type or "fork",
+                    definition=definition,
+                    conversation=conversation,
+                    wt=wt,
+                    fork_style=fork_mode,
+                    inject_task=not fork_mode,
+                    task="" if fork_mode else task_text,
+                    model_alias=p.model or "",
+                    client=client,
+                    resume=False,
+                )
+                return ToolResult(
+                    f"队员已加入团队 {p.team_name}。\n"
+                    f"队员名: {teammate_name}  Task ID: {task_id}\n"
+                    f"副本: {wt.path if wt is not None else '(无)'}\n"
+                    f"下一步: 用团队共享任务工具拆解任务(TaskCreate + add_blocked_by 标依赖);\n"
+                    f"队员空闲时会通知你;SendMessage(to=\"{teammate_name}\") 可追加指令(§8.2 续写)。",
+                )
+
+            # 独立 checker(§10):dontAsk=矩阵全放行;非 dontAsk 的 ask→拒绝
+            # worktree 模式下 sandbox 圈定到副本目录(§5 步骤 2)
+            sandbox_root = wt.path if wt is not None else parent._work_dir
+            mode = (
+                PermissionMode.DONT_ASK
+                if definition.permission_mode == "dontAsk"
+                else PermissionMode(definition.permission_mode)
             )
-            bg = self._task_manager.get(task_id)
-            if bg is not None:
-                recorder.bind_task(bg)
-            return ToolResult(
-                f"Sub-agent launched in background.\n"
-                f"Task ID: {task_id}\n"
-                f"Agent: {display}\n"
-                f"Type: {'fork' if fork_mode else p.subagent_type}\n"
-                f"The system will notify automatically when it completes.\n"
-                f"Do NOT wait, sleep, or poll. Report the task ID to the user and move on.",
+            checker = PermissionChecker(
+                mode=mode,
+                sandbox=PathSandbox(sandbox_root) if sandbox_root else None,
             )
+            if definition.permission_mode != "dontAsk":
+                checker = _SubAgentChecker(checker)
+
+            # 新建子 Agent(§5.1:两模式共用同一构造器,只字段值不同)
+            system_prompt = parent._system_prompt if fork_mode else definition.system_prompt
+            sub_agent = AgentTool._create_agent(
+                parent=parent,
+                client=client,
+                system_prompt=system_prompt,
+                registry=registry,
+                checker=checker,
+                max_iterations=definition.max_turns,
+                clone_replacement_state=fork_mode,  # §5.2:fork 克隆父状态保 cache 前缀
+                work_dir=sandbox_root,
+            )
+            sub_agent.is_fork = fork_mode          # 防递归兜底标记(§5.5)
+            sub_agent.parent_id = getattr(parent, "parent_id", None)
+            runner = SubAgentRunner(sub_agent, conversation, inject_task=not fork_mode)
+
+            display = p.name or p.subagent_type or "fork"
+            log.info(
+                "sub-agent spawned: type=%s mode=%s name=%s team=%s",
+                p.subagent_type or "fork",
+                "background" if is_background else "foreground",
+                display,
+                p.team_name or "-",
+            )
+
+            if wt is not None:
+                runner = _WorktreeBgRunner(runner, self._worktree_manager, wt)
+            if is_background:
+                from archcode.agents.task_manager import ProgressRecorder
+
+                recorder = ProgressRecorder()
+                sub_agent._progress_recorder = recorder  # 实时进度(任务面板)
+                bg_agent: Any = runner
+                task_id = self._task_manager.launch(
+                    bg_agent,
+                    task="" if fork_mode else task_text,
+                    name=display,
+                    role=p.subagent_type or "fork",
+                )
+                bg = self._task_manager.get(task_id)
+                if bg is not None:
+                    recorder.bind_task(bg)
+                return ToolResult(
+                    f"Sub-agent launched in background.\n"
+                    f"Task ID: {task_id}\n"
+                    f"Agent: {display}\n"
+                    f"Type: {'fork' if fork_mode else p.subagent_type}\n"
+                    f"The system will notify automatically when it completes.\n"
+                    f"Do NOT wait, sleep, or poll. Report the task ID to the user and move on.",
+                )
+
+        except (Exception, asyncio.CancelledError):
+            if wt is not None:
+                note = await _finish_worktree(self._worktree_manager, wt)
+                if note:
+                    log.warning("%s", note)
+            raise
 
         fg_start = time.monotonic()
         result = await self._task_manager.observe_foreground(
-            runner, task_text, display, p.subagent_type or "fork",
+            runner, task_text, display, p.subagent_type or "fork", parent_abort=getattr(parent, "_abort_event", None),
         )
         log.info(
             "sub-agent completed: type=%s elapsed=%.1fs",
             p.subagent_type,
             time.monotonic() - fg_start,
         )
-        # worktree 收尾(§5 步骤 5/6):auto_cleanup 验货,保留时追加路径/分支
-        if wt is not None:
-            cleanup = await self._worktree_manager.auto_cleanup(wt.name, wt.head_commit)
-            if cleanup.get("kept"):
-                result = (result or "") + (
-                    f"\n[Worktree 保留在 {cleanup['path']}，分支 {cleanup['branch']}]"
-                )
         return ToolResult(output=result or "(sub-agent returned no output)")
 
     async def _launch_teammate(
@@ -581,8 +615,6 @@ class AgentTool(Tool):
             mode=mode,
             sandbox=PathSandbox(sandbox_root) if sandbox_root else None,
         )
-        if definition.permission_mode != "dontAsk":
-            checker = _SubAgentChecker(checker)
         checker = _TeammateChecker(checker, self._team_manager, team_name, teammate_name)
 
         # 新建队员 Agent(§5.1:system prompt + 队员附录)

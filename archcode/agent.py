@@ -843,12 +843,11 @@ class Agent:
         sandbox = getattr(self._permission_checker, "sandbox", None)
         checker = self._permission_checker
         if tc.tool_name == "ReadFile" and str(normalized_args.get("file_path", "")).startswith("memory://"):
-            checker = copy(checker)
             sandbox = copy(sandbox or tool.sandbox)
             if self._memory_manager:
                 sandbox.memory_resolver = self._memory_manager.resolve_memory_path
             if checker is not None:
-                checker.sandbox = sandbox
+                checker = checker.with_sandbox(sandbox)
         if sandbox is not None:
             sandbox.result_dir = self._session_dir.resolve() if self._session_dir else None
         if isinstance(tool, (FileTool, Glob, Grep)):
@@ -1139,7 +1138,8 @@ class Agent:
             final = None
             async for item in self._execute_tool(tc):
                 if isinstance(item, PermissionRequest):
-                    # 并发路径不应触发 HITL（ask 的工具不并发），跳过即可
+                    if not item.future.done():
+                        item.future.set_result(False)
                     continue
                 final = item
             if final is None:
@@ -1625,7 +1625,8 @@ class Agent:
                 self.total_output_tokens += result_collector.response.output_tokens
                 if self._progress_recorder is not None:
                     self._progress_recorder.record_usage(
-                        self.total_input_tokens, self.total_output_tokens
+                        self.total_input_tokens, self.total_output_tokens,
+                        result_collector.response.cache_read, result_collector.response.cache_creation,
                     )
                 yield UsageEvent(
                     input_tokens=result_collector.response.input_tokens,
@@ -1814,7 +1815,10 @@ class Agent:
         result = ""
         async with aclosing(self.run(user_input, conversation)) as events:
             async for event in events:
-                if isinstance(event, LoopComplete):
+                if isinstance(event, PermissionRequest):
+                    if not event.future.done():
+                        event.future.set_result(False)
+                elif isinstance(event, LoopComplete):
                     result = event.text
                 elif isinstance(event, ErrorEvent):
                     raise RuntimeError(event.message)

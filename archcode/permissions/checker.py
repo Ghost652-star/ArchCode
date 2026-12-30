@@ -82,6 +82,12 @@ class PermissionChecker:
     # 主入口
     # ------------------------------------------------------------------
 
+    def with_sandbox(self, sandbox):
+        from copy import copy
+        checker = copy(self)
+        checker.sandbox = sandbox
+        return checker
+
     def check(
         self,
         tool_name: str,

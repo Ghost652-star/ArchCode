@@ -36,6 +36,8 @@ const titles: Record<string, string> = {
   files: '引用与文件', compressions: '压缩记录', detail: '任务详情',
 }
 const labels: Record<string, string> = {
+  compressing: '正在压缩上下文', generating: '正在生成', waiting_model: '等待模型名额', tool_running: '正在执行工具',
+  cancelling: '正在取消', finalizing: '正在收尾',
   running: '运行中', completed: '已完成', failed: '失败', interrupted: '已中断',
   waiting: '等待确认', pending: '待处理', queued: '排队中', rate_limited:'限流等待', retrying:'等待重试', cancelled: '已取消',
 }
@@ -123,7 +125,7 @@ function TaskList({ tasks, select }: { tasks: Task[]; select: (task: Task) => vo
             <b className={s.cut}>{task.name}</b>
             {parent && <small className={s.cut}>来自 {parent.name}</small>}
             <span className={s.clamp}>{isActive(task) && task.activity || task.task || task.role}</span>
-            <small>{[labels[task.status], elapsed(task.elapsed), task.tool_calls != null && task.tool_calls + ' 次调用'].filter(Boolean).join(' · ')}</small>
+            <small>{[labels[task.phase ?? ''] ?? labels[task.status], elapsed(task.elapsed), task.tool_calls != null && task.tool_calls + ' 次调用'].filter(Boolean).join(' · ')}</small>
           </span>
           <ChevronRight size={14}/>
         </button>
@@ -166,11 +168,20 @@ function TaskDetail({ sessionId, task, refresh, revision }: { sessionId: string;
       <div className={s.line}>
         <Avatar task={task}/>
         <div className={s.grow}><b>{task.name}</b>
-          <small>{[task.role, labels[task.status], elapsed(task.elapsed)].filter(Boolean).join(' · ')}</small>
+          <small>{[task.role, labels[task.phase ?? ''] ?? labels[task.status], elapsed(task.elapsed)].filter(Boolean).join(' · ')}</small>
         </div>
       </div>
       <p>{detail?.task || task.task}</p>
       <small>{[task.tool_calls != null && task.tool_calls + ' 次调用', tokens > 0 && fmtTokens(tokens) + ' tokens'].filter(Boolean).join(' · ')}</small>
+      {active && task.activity && <small>{task.activity}</small>}
+      {!active && <small>{[
+        tokens === 0 && '用量未知',
+        !!task.retries && ('重试 ' + task.retries + ' 次'),
+        !!task.waited && ('等待 ' + elapsed(task.waited)),
+        !!task.cache_read && ('缓存读取 ' + fmtTokens(task.cache_read)),
+        !!task.cache_creation && ('缓存写入 ' + fmtTokens(task.cache_creation)),
+      ].filter(Boolean).join(' · ')}</small>}
+      {task.worktree && <p>{task.worktree}</p>}
       {loadFailed && <p role="alert">任务详情暂不可用，请刷新重试。</p>}
       {error && <p role="alert">{error}</p>}
       {active && task.cancellable && <button disabled={pending} className={s.stop} onClick={cancel}>
@@ -371,7 +382,7 @@ export default function SessionOverview(props: Props) {
                 <b className={s.cut}>{task.name}</b>
                 <small className={s.cut}>{task.activity || task.task || task.role}</small>
               </span>
-              <small className={s.taskState} data-status={task.status}>{labels[task.status] ?? task.status}</small>
+              <small className={s.taskState} data-status={task.status}>{labels[task.phase ?? ''] ?? labels[task.status] ?? task.status}</small>
               <ChevronRight size={13}/>
             </button>)}
           {tasks.length > 3 && <button className={s.line} onClick={agents}>查看全部 <ChevronRight size={14}/></button>}

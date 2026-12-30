@@ -82,7 +82,16 @@ class SkillExecutor:
         # 目录型 skill:先注册 tool.json 专属工具(§4.7 序列第 1 步)——
         # allowedTools 可引用它们;随后过滤。失败回滚,与 inline 同款事务(0.5)。
         owned: list[str] = []
-        registry = agent._tool_registry
+        # Directory tools belong to the fork only.
+        from archcode.tools.registry import ToolRegistry
+        parent = agent._tool_registry
+        registry = ToolRegistry()
+        for tool in parent.list_tools():
+            registry.register(tool, parent.owner_of(tool.name))
+            if not parent.is_enabled(tool.name):
+                registry.disable(tool.name)
+            if parent.is_discovered(tool.name):
+                registry.mark_discovered(tool.name)
         owner = f"skill:{manifest.name}"
         if manifest.is_directory and manifest.skill_dir is not None and registry is not None:
             from archcode.skills.directory import register_skill_tools
@@ -162,7 +171,8 @@ class SkillExecutor:
             taken.append(message)
             used += cost
         fork_conv = ConversationManager()
-        fork_conv.history = list(reversed(taken))
+        from copy import deepcopy
+        fork_conv.history = deepcopy(list(reversed(taken)))
         return fork_conv
 
     def _activate_inline(
@@ -175,6 +185,9 @@ class SkillExecutor:
         name = manifest.name
         registry = getattr(self.agent, "_tool_registry", None)
         owner = f"skill:{name}"
+
+        if getattr(self.agent, "_spawned", False) and manifest.is_directory and manifest.skill_dir is not None and (manifest.skill_dir / "tool.json").is_file():
+            return f"Error: 子任务不可通过 inline Skill 扩展工具集: {name}"
 
         # 目录型 Skill:先注册自有专属工具(0.5)——allowedTools 可引用它们
         owned: list[str] = []

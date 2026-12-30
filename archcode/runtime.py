@@ -194,7 +194,7 @@ def build_child_agent(
     from uuid import uuid4
 
     root = work_dir if work_dir is not None else parent._work_dir
-    if registry is not None and root is not None:
+    if registry is not None:
         from archcode.tools.registry import ToolRegistry
         from archcode.tools.file_state import FileState
         from archcode.tools.file_io import FileTool
@@ -205,9 +205,12 @@ def build_child_agent(
         state = FileState()
         for tool in registry.list_tools():
             name = tool.name
-            if isinstance(tool, FileTool):
+            if name == "LoadSkill":
+                from archcode.skills.tools import LoadSkillTool
+                tool = LoadSkillTool()
+            elif root is not None and isinstance(tool, FileTool):
                 tool = type(tool)(Path(root), state=state)
-            elif isinstance(tool, (Bash, Glob, Grep)):
+            elif root is not None and isinstance(tool, (Bash, Glob, Grep)):
                 tool = type(tool)(Path(root))
             elif isinstance(tool, ToolSearchTool):
                 tool = ToolSearchTool(scoped, protocol=client.protocol)
@@ -229,7 +232,20 @@ def build_child_agent(
         tool_result_namespace=uuid4().hex,
     )
     child._hook_engine = parent._hook_engine
+    if root is not None and root != parent._work_dir and child._hook_engine is not None:
+        from copy import copy
+        child._hook_engine = copy(child._hook_engine)
+        child._hook_engine._work_dir = Path(root)
+    if getattr(parent, "_memory_manager", None) is not None:
+        from copy import copy
+        child._memory_manager = copy(parent._memory_manager)
+        child._memory_manager.auto_extract = False
+        child._memory_manager.status = {"state": "idle"}
     child._skill_loader = parent._skill_loader
+    if registry and child._skill_loader and registry.get("LoadSkill"):
+        registry.get("LoadSkill").set_executor(SkillExecutor(
+            agent=child, loader=child._skill_loader, recovery=child._recovery_state,
+        ))
     child._spawned = True
     if inherit_tool_history:
         child._replacement_state = deepcopy(parent._replacement_state)

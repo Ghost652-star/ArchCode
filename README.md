@@ -1,6 +1,6 @@
 # ArchCode
 
-**[下载 Windows x64 安装包 · v0.3.4](https://github.com/Ghost652-star/ArchCode/releases/download/v0.3.4/ArchCode-0.3.4-windows-x64-setup.exe)** · [发行说明与 SHA256 校验文件](https://github.com/Ghost652-star/ArchCode/releases/tag/v0.3.4)
+**[下载 Windows x64 安装包 · v0.3.5](https://github.com/Ghost652-star/ArchCode/releases/download/v0.3.5/ArchCode-0.3.5-windows-x64-setup.exe)** · [发行说明与 SHA256 校验文件](https://github.com/Ghost652-star/ArchCode/releases/tag/v0.3.5)
 
 [English](README.en.md) · [Windows 桌面版](#windows-桌面版) · [源码运行](#源码运行) · [架构](#架构) · [配置手册](REFERENCE.md#配置)
 
@@ -92,7 +92,7 @@ uv run archcode -w "../my-project" -p "请找出项目入口和测试命令，�
 | --- | --- |
 | 找回之前的任务 | 按 `Ctrl+K` 搜索命令、已打开工作区的会话或当前项目文件名 |
 | 指定阅读范围 | 输入 `@` 引用文件，输入 `/` 选择命令或技能 |
-| 跟进并行任务 | 打开右上角的会话概览，查看计划和子智能体，点击任务查看工具步骤与结果预览 |
+| 跟进并行任务 | 打开右上角的会话概览，查看子智能体的排队、重试和执行进度，点击任务查看步骤和结果或取消后台任务 |
 | 查看上下文 | 在会话概览里检查上下文占用、压缩记录和引用文件 |
 | 调整设置 | 在左下角管理模型、MCP、Skills、子 Agent、Hooks、权限和外观 |
 

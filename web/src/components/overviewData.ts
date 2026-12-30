@@ -11,6 +11,12 @@ export interface Task {
   input_tokens?: number
   output_tokens?: number
   tool_calls?: number
+  phase?: string
+  retries?: number
+  waited?: number
+  cache_read?: number
+  cache_creation?: number
+  worktree?: string
   activity?: string
   result_preview?: string
   cancellable?: boolean

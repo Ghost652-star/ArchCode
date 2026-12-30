@@ -18,7 +18,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from archcode.logctx import task_scope
+from archcode.logctx import task_scope, safe_preview
 
 log = logging.getLogger(__name__)
 
@@ -30,6 +30,10 @@ class ProgressInfo:
     tool_call_count: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_read: int = 0
+    cache_creation: int = 0
+    current_tool: str = ""
+    usage_known: bool = False
     last_activity: str = ""
     context: dict[str, Any] | None = None
 
@@ -84,14 +88,19 @@ class ProgressRecorder:
         self.bg = bg
 
     def record_tool(self, tool_name: str, args: dict[str, Any] | None, tool_id: str = "") -> None:
+        if self.bg:
+            self.bg.phase = "tool_running"
         self.info.tool_call_count += 1
         self.info.last_activity = describe_tool_call(tool_name, args)
+        self.info.current_tool = tool_name
 
         if self.bg and self.bg.activity:
             label = self.info.last_activity if tool_name in ("ReadFile", "WriteFile", "EditFile") else tool_name
             self.bg.activity.step(self.bg.id, id=tool_id, label=label[:160], status="running")
 
     def finish_tool(self, tool_id, failed, elapsed, tc=None, work_dir=None):
+        if self.bg:
+            self.bg.phase = "generating"
         if not self.bg or not self.bg.activity:
             return
         store = self.bg.activity
@@ -105,12 +114,16 @@ class ProgressRecorder:
         self.info.context.update(tokens=tokens, window=window, output_limit=output_limit)
 
     def start_compression(self, mode: str) -> None:
+        if self.bg:
+            self.bg.phase = "compressing"
         context = self.info.context
         context["running"] = {"mode": mode, "before_tokens": context["tokens"]}
         self._publish_context()
 
     def finish_compression(self, tokens: int, success: bool) -> None:
         context = self.info.context
+        if self.bg:
+            self.bg.phase = "generating"
         pending = context.pop("running", None) if context else None
         if not pending:
             return
@@ -125,8 +138,11 @@ class ProgressRecorder:
         if self.bg and self.bg.activity:
             self.bg.activity.task_context(self.bg.id, self.info.context)
 
-    def record_usage(self, input_tokens: int, output_tokens: int) -> None:
+    def record_usage(self, input_tokens: int, output_tokens: int, cache_read=0, cache_creation=0) -> None:
         """累计制:agent 每轮把自身累计总量传入(非增量)。"""
+        self.info.cache_read += cache_read
+        self.info.cache_creation += cache_creation
+        self.info.usage_known = self.info.usage_known or bool(input_tokens or output_tokens or cache_read or cache_creation)
         self.info.input_tokens = input_tokens
         self.info.output_tokens = output_tokens
 
@@ -146,6 +162,62 @@ class BackgroundTask:
     cancel: Callable[[], None] | None = None  # 延后的 ESC / 超时转换使用(§8.1/8.3)
     progress: ProgressInfo = field(default_factory=ProgressInfo)
     activity: Any = field(default=None, repr=False)
+    phase: str = "queued"
+    stopping: bool = False
+    retries: int = 0
+    wait_reason: str = ""
+    wait_until: float = 0
+    wait_started: float = 0
+    waited: float = 0
+    worktree: str = ""
+
+    def update_wait(self, reason, wait):
+        now = time.monotonic()
+        if self.wait_started:
+            self.waited += now - self.wait_started
+        self.wait_started = now if reason else 0
+        self.wait_until = now + wait
+        if "重试" in reason:
+            self.retries += 1
+            self.phase = "retrying"
+            reason = f"第 {self.retries} 次重试"
+        else:
+            self.phase = ("rate_limited" if "限流" in reason else
+                          "waiting_model" if reason else "generating")
+        self.wait_reason = reason
+
+    def snapshot(self, runner):
+        self.update_wait("", 0)
+        self.phase = "finalizing"
+        self.worktree = getattr(runner, "worktree_note", "")
+        for key in ("input_tokens", "output_tokens"):
+            if not getattr(self.progress, key):
+                setattr(self.progress, key, int(getattr(runner, "total_" + key, 0) or 0))
+
+
+async def _foreground(runner, task, parent_abort, bg):
+    """A foreground delegation belongs to this turn. Detached runners never use this signal."""
+    if parent_abort is None:
+        return await runner.run_to_completion(task)
+    run = asyncio.create_task(runner.run_to_completion(task))
+    stop = asyncio.create_task(parent_abort.wait())
+    try:
+        done, _ = await asyncio.wait((run, stop), return_when=asyncio.FIRST_COMPLETED)
+        if run in done:
+            return run.result()
+        bg.stopping = True
+        abort = getattr(getattr(runner, "agent", None), "_abort_event", None)
+        if abort is not None:
+            abort.set()
+        if bg.phase in ("tool_running", "finalizing"):
+            await asyncio.wait((run,), timeout=2)
+        raise RuntimeError("[aborted] 前台子任务已停止")
+    finally:
+        stop.cancel()
+        if not run.done():
+            run.cancel()
+        await asyncio.gather(run, stop, return_exceptions=True)
+
 
 
 class TaskManager:
@@ -164,9 +236,8 @@ class TaskManager:
     async def cancel_and_wait(self) -> None:
         while self._async_tasks:
             tasks = tuple(self._async_tasks.values())
-            for task in tasks:
-                if not task.done() and not task.cancelling():
-                    task.cancel()
+            for task_id in tuple(self._async_tasks):
+                self.cancel(task_id)
             await asyncio.gather(*tasks, return_exceptions=True)
             await asyncio.sleep(0)
 
@@ -175,28 +246,35 @@ class TaskManager:
         self.drain_notifications()
         self._tasks.clear()
 
-    async def observe_foreground(self, runner, task: str, name: str, role: str):
-        if not self.activity:
-            return await runner.run_to_completion(task)
+    async def observe_foreground(self, runner, task: str, name: str, role: str, parent_abort=None):
+        from archcode.llm.scheduler import report
         bg = BackgroundTask(id=uuid.uuid4().hex[:8], name=name, task=task, agent=runner)
-        recorder = ProgressRecorder()
-        recorder.bind_task(bg)
-        runner.agent._progress_recorder = recorder
-        self.activity.start(bg, role)
+        if hasattr(runner, "agent"):
+            recorder = ProgressRecorder()
+            recorder.bind_task(bg)
+            runner.agent._progress_recorder = recorder
+        if self.activity:
+            self.activity.start(bg, role)
+        token = report.set(bg.update_wait)
         try:
             with task_scope(bg.id):
-                bg.result = await runner.run_to_completion(task)
+                bg.phase = "generating"
+                bg.result = await _foreground(runner, task, parent_abort, bg)
             bg.status = "completed"
             return bg.result
         except asyncio.CancelledError:
             bg.status = "cancelled"
             raise
         except Exception as exc:
-            bg.status, bg.result = "failed", str(exc)
+            bg.status = "cancelled" if bg.stopping else "failed"
+            bg.result = safe_preview(exc, 500)
             raise
         finally:
+            report.reset(token)
+            bg.snapshot(runner)
             bg.end_time = time.monotonic()
-            bg.activity.finish(bg)
+            if bg.activity:
+                bg.activity.finish(bg)
 
     def launch(self, agent: Any, task: str, name: str = "", *, role: str = "Agent") -> str:
         """登记并以后台协程启动一个任务;立即返回 task_id(§8.2)。
@@ -210,13 +288,12 @@ class TaskManager:
         log.info("bg task launched: id=%s name=%s", task_id, bg.name)
         async_task = asyncio.create_task(self._run_background(task_id))
         self._async_tasks[task_id] = async_task
-        bg.cancel = async_task.cancel
+        bg.cancel = lambda: self.cancel(task_id)
+        if isinstance(agent, SubAgentRunner) and not getattr(agent.agent, "_progress_recorder", None):
+            recorder = ProgressRecorder()
+            agent.agent._progress_recorder = recorder
+            recorder.bind_task(bg)
         if self.activity:
-            if isinstance(agent, SubAgentRunner) and not getattr(agent.agent, "_progress_recorder", None):
-                # Skill forks use a bare SubAgentRunner rather than AgentTool.
-                recorder = ProgressRecorder()
-                agent.agent._progress_recorder = recorder
-                recorder.bind_task(bg)
             self.activity.start(bg, role)
 
         # Cancellation before entering _run_background skips its finally block.
@@ -241,25 +318,21 @@ class TaskManager:
         with task_scope(task_id):  # 关联列:本任务协程内的日志行都带 task id
             try:
                 from archcode.llm.scheduler import report
-                def update(reason, wait):
-                    bg.wait_reason = reason
-                    bg.wait_until = time.monotonic() + wait
-                report.set(update)
+                report.set(bg.update_wait)
+                bg.phase = "generating"
                 bg.result = await bg.agent.run_to_completion(bg.task)
-                bg.status = "completed"
+                bg.status = "cancelled" if bg.stopping else "completed"
             except asyncio.CancelledError:
                 bg.status = "cancelled"
                 bg.result = "Task was cancelled"
             except Exception as exc:  # 异常保护:子 agent 崩溃不影响主程序(§8.2)
-                bg.status = "failed"
-                bg.result = f"Error: {exc}"
+                bg.status = "cancelled" if bg.stopping else "failed"
+                bg.result = "Task was cancelled" if bg.stopping else safe_preview(f"Error: {exc}", 500)
             finally:
                 bg.end_time = time.monotonic()
-                # 有 recorder 的任务 progress 已实时累计(不覆盖);无 recorder 的
-                # 结束时一次性快照(runner 暴露 total_* 才有值)
-                if not bg.progress.input_tokens and not bg.progress.output_tokens:
-                    bg.progress.input_tokens = int(getattr(bg.agent, "total_input_tokens", 0) or 0)
-                    bg.progress.output_tokens = int(getattr(bg.agent, "total_output_tokens", 0) or 0)
+                bg.snapshot(bg.agent)
+                if bg.worktree and bg.worktree not in bg.result:
+                    bg.result += "\n" + bg.worktree
                 bg.agent = None
                 bg.cancel = None
                 self._async_tasks.pop(task_id, None)
@@ -276,8 +349,8 @@ class TaskManager:
                     log.warning("bg task cancelled: id=%s name=%s", task_id, bg.name)
                 else:
                     log.error(
-                        "bg task failed: id=%s name=%s error=%.200s",
-                        task_id, bg.name, bg.result,
+                        "bg task failed: id=%s name=%s error=%s",
+                        task_id, bg.name, safe_preview(bg.result, 200).splitlines()[0],
                     )
                 if bg.activity:
                     bg.activity.finish(bg)
@@ -305,12 +378,21 @@ class TaskManager:
     def cancel(self, task_id: str) -> bool:
         """取消一个运行中的任务(字段与方法的插座给延后的 ESC/超时转换,§8.1)。"""
         bg = self._tasks.get(task_id)
-        if bg is None or bg.status != "running":
+        if bg is None or bg.status != "running" or bg.stopping:
             return False
         async_task = self._async_tasks.get(task_id)
         if async_task is not None and not async_task.done() and not async_task.cancelling():
             log.info("bg task cancel requested: id=%s", task_id)
-            async_task.cancel()
+            bg.stopping = True
+            bg.cancel = None
+            runner = getattr(bg.agent, "_runner", bg.agent)
+            abort = getattr(getattr(runner, "agent", None), "_abort_event", None)
+            if abort is None or bg.phase not in ("queued", "tool_running", "finalizing"):
+                async_task.cancel()
+            else:
+                abort.set()
+                timer = asyncio.get_running_loop().call_later(2, async_task.cancel)
+                async_task.add_done_callback(lambda _: timer.cancel())
             return True
         return False
 
@@ -332,6 +414,8 @@ class SubAgentRunner:
         self.total_output_tokens = 0
 
     async def run_to_completion(self, task: str) -> str:
+        if getattr(self.agent, "_abort_event", None) and self.agent._abort_event.is_set():
+            raise asyncio.CancelledError
         if self._inject_task:
             self._conversation.add_user(task, source="delegated")
         from archcode.context.manager import retain_inherited_tool_results
@@ -344,6 +428,6 @@ class SubAgentRunner:
                 result = await self.agent.run_to_completion("", self._conversation)
         finally:
             child.reset(token)
-        self.total_input_tokens = int(getattr(self.agent, "total_input_tokens", 0) or 0)
-        self.total_output_tokens = int(getattr(self.agent, "total_output_tokens", 0) or 0)
+            self.total_input_tokens = int(getattr(self.agent, "total_input_tokens", 0) or 0)
+            self.total_output_tokens = int(getattr(self.agent, "total_output_tokens", 0) or 0)
         return result

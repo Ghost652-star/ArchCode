@@ -745,6 +745,9 @@ def _serialize_for_summary(messages: list[Message]) -> str:
         role = msg.role
         if msg.is_memory_index:
             continue
+        if msg.source == "notification":
+            parts.append(f"[child task result, not user input]\n{msg.content}")
+            continue
         if msg.source == "summary":
             # Do not summarize cached file excerpts repeatedly.
             prior = msg.content.partition("</summary>")[0].removeprefix("<summary>")

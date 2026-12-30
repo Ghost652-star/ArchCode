@@ -59,3 +59,13 @@ class CorrelationFilter(logging.Filter):
         record.sess = _SESSION.get() or "-"  # type: ignore[attr-defined]
         record.task = _TASK.get() or "-"  # type: ignore[attr-defined]
         return True
+
+
+def safe_preview(value, size):
+    """Bound diagnostic text, removing code blocks and common credentials."""
+    import re
+    text = re.sub(r"(?s)(~~~|\x60{3}).*?(?:\1|$)",
+                  "[代码省略]", str(value or ""))
+    text = re.sub(r"(?i)(?:bearer\s+|(?:api[_-]?key|token|password|secret)\s*[:=]\s*)\S+|sk-[\w.-]{8,}",
+                  "[已隐藏]", text)
+    return text[:size]

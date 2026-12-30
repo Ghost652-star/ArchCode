@@ -9,18 +9,10 @@ import time
 from pathlib import Path
 from copy import deepcopy
 
-from archcode.logctx import get_task_id
+from archcode.logctx import get_task_id, safe_preview as _preview
 
 log = logging.getLogger(__name__)
 _LIMIT = 5 * 1024 * 1024
-
-
-def _preview(value, size):
-    text = re.sub(r"(?s)(~~~|\x60{3}).*?(?:\1|$)",
-                  "[代码省略]", str(value or ""))
-    text = re.sub(r"(?i)(?:bearer\s+|(?:api[_-]?key|token|password|secret)\s*[:=]\s*)\S+|sk-[\w-]{8,}",
-                  "[已隐藏]", text)
-    return text[:size]
 
 
 def _now():
@@ -223,6 +215,10 @@ class ActivityStore:
                                   context=context,
                                   elapsed=(bg.end_time or time.monotonic()) - bg.start_time,
                                   result_preview=_preview(bg.result, 2000), activity="",
+                                  worktree=_preview(getattr(bg, "worktree", ""), 500),
+                                  retries=getattr(bg, "retries", 0), waited=round(getattr(bg, "waited", 0), 2),
+                                  cache_read=getattr(bg.progress, "cache_read", 0),
+                                  cache_creation=getattr(bg.progress, "cache_creation", 0),
                                   input_tokens=bg.progress.input_tokens,
                                   output_tokens=bg.progress.output_tokens,
                                   tool_calls=bg.progress.tool_call_count))
@@ -234,9 +230,13 @@ class ActivityStore:
         if bg:
             if bg.progress.context:
                 result["context"] = deepcopy(bg.progress.context)
-            if getattr(bg, "wait_reason", ""):
-                result["status"] = ("retrying" if "重试" in bg.wait_reason else
-                                    "rate_limited" if "限流" in bg.wait_reason else "queued")
+            result["phase"] = "cancelling" if getattr(bg, "stopping", False) else getattr(bg, "phase", "generating")
+            result["retries"] = getattr(bg, "retries", 0)
+            if result["phase"] == "cancelling":
+                result["activity"] = "正在取消"
+            elif result["phase"] == "tool_running":
+                result["activity"] = bg.progress.current_tool
+            elif getattr(bg, "wait_reason", ""):
                 remaining = max(0, int(bg.wait_until - time.monotonic() + .99))
                 result["activity"] = bg.wait_reason + (f" · {remaining}s" if remaining else "")
             result.update(elapsed=time.monotonic() - bg.start_time,
