@@ -27,7 +27,7 @@ export interface AgentState {
 
 /** 对话流条目(SSE 事件累积的渲染单元)。 */
 export type Item =
-  | { kind: 'user'; text: string; ts?: number }
+  | { kind: 'user'; attachments?:import('./components/Attachments').Attachment[];vision_summary?:string;text: string; ts?: number }
   | { kind: 'reasoning'; text: string; running: boolean; startTs?: number; elapsed?: number }
   | {
       kind: 'tool'
@@ -62,6 +62,17 @@ export interface QuestionOption {
   description?: string
 }
 
+export interface PlanSubmission {
+  plan_id: string
+  revision: number
+  content_hash: string
+  title: string
+  summary?: string
+  steps?: string[]
+  acceptance?: string[]
+  path?: string
+}
+
 export interface PermissionState {
   category?: string
   target?: string
@@ -73,6 +84,8 @@ export interface PermissionState {
   /** AskUserQuestion 的选项可能是字符串或 {label, description} 对象。 */
   options: Array<string | QuestionOption> | null
   multiSelect: boolean
+  /** SubmitPlan 审阅请求附带的计划提交信息。 */
+  plan?: PlanSubmission
 }
 
 export interface Usage {
@@ -139,4 +152,27 @@ export interface TodoItem {
 /** @ 文件引用搜索结果(§13-B1)。 */
 export interface FileSearch {
   results: string[]
+}
+
+/** M6 计划流程状态（GET /api/sessions/{id}/plan 与 plan_* 事件载荷）。 */
+export interface PlanInfo {
+  session_id?: string
+  active: boolean
+  state: string
+  plan_id: string
+  plan_path: string
+  previous_permission_mode?: string
+  permission_mode?: string
+  title?: string
+  revision?: number
+  status?: string
+  steps?: string[]
+  acceptance?: string[]
+  summary?: string
+  content_hash?: string
+  created_at?: number
+  updated_at?: number
+  approved_at?: number | null
+  execution_turn_ids?: string[]
+  decision?: { action?: string; feedback?: string; at?: number } | null
 }

@@ -1,5 +1,7 @@
+import {VisionSettings} from './Attachments'
 import Operations from './Operations'
 import MemorySettings from './MemorySettings'
+import HistorySearchSettings from './HistorySearchSettings'
 import {desktop,DesktopPanel} from '../Desktop'
 import {HardDrive,Monitor,Activity,Info,BookOpen} from 'lucide-react'
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
@@ -295,7 +297,7 @@ export default function SettingsPanel({
               <span>{active.desc}</span>
             </div>
             {section === 'operations' && <Operations key={scope+workspace} {...{workspace,scope,sessionId}}/>}
-            {section === 'memory' && <MemorySettings key={scope + workspace} {...{scope, workspace, sessionId, dirty, setSaving}} />}
+            {section === 'memory' && <><HistorySearchSettings workspace={workspace} /><MemorySettings key={scope + workspace} {...{scope, workspace, sessionId, dirty, setSaving}} /></>}
             {desktop && ["storage","behavior","diagnostics","updates"].includes(section) && <DesktopPanel section={section} workspace={workspace}/>}
             {savedPath && <div className={styles.hint}>已写入 {savedPath}</div>}
             {diagnostics.map((msg, i) => <div key={i} className={styles.errorText}>{msg}</div>)}
@@ -305,6 +307,7 @@ export default function SettingsPanel({
                 : <div role="status" className={styles.hint}>正在加载配置…</div>)}
             {['models', 'mcp', 'hooks'].includes(section) && loaded === scope && !exists && <div className={styles.hint}>首次保存时会在当前作用域创建 config.yaml。</div>}
 
+            {section==='models' && workspace && <VisionSettings workspace={workspace} key={workspace}/>}
             {section === 'models' && loaded === scope && (
               <ProviderSection
                 current={model}

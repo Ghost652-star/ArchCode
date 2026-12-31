@@ -53,6 +53,14 @@ async def handle_plan(context: CommandContext) -> None:
     await context.ui.toggle_plan_mode(context.raw_args)
 
 
+async def handle_exit_plan(context: CommandContext) -> None:
+    await context.ui.exit_plan_mode()
+
+
+async def handle_jobs(context: CommandContext) -> None:
+    context.ui.handle_jobs(context.raw_args)
+
+
 async def handle_permission(context: CommandContext) -> None:
     await context.ui.configure_permission(context.raw_args)
 
@@ -272,6 +280,8 @@ def built_in_command_specs() -> list[CommandSpec]:
         CommandSpec("compact", "压缩当前会话上下文。", "/compact [额外关注点]", handle_compact),
         CommandSpec("clear", "新建并切换至干净会话。", "/clear", handle_clear),
         CommandSpec("plan", "进入或退出 Plan Mode。", "/plan [任务]", handle_plan),
+        CommandSpec("exit-plan", "退出 Plan Mode 并保留计划文件。", "/exit-plan", handle_exit_plan),
+        CommandSpec("jobs", "查看或停止后台命令。", "/jobs [<task_id>|stop <task_id>]", handle_jobs),
         CommandSpec("permission", "查看或切换权限模式。", "/permission [mode <模式>]", handle_permission),
         CommandSpec("session", "管理持久化会话。", "/session [子命令]", handle_session),
         CommandSpec("memory", "查看和管理长期记忆。", "/memory [子命令]", handle_memory),

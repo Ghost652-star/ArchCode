@@ -17,7 +17,7 @@ START = time.monotonic()
 LOCK = asyncio.Lock()
 USER_FILES = {"appearance","config.yaml","config.yaml.bak","AGENTS.md","agents","skills","memory",
               "storage.json","ui-state.json","window.json","updates","logs"}
-VERSION = "0.3.6"
+VERSION = "0.3.7"
 
 
 def size(folder):
@@ -165,7 +165,7 @@ def operate(root, projects, busy, body):
     for name,path in folders.items():
         try:
             total=size(path) if name not in ("user","install") else None
-            parts={sub:size(path/sub) for sub in ("sessions","session/tool-results","checkpoints","search.sqlite3","usage.sqlite3","diagnostics.jsonl","memory","skills","agents","teams","worktrees","appearance/wallpapers") if (path/sub).exists()}
+            parts={sub:size(path/sub) for sub in ("attachments","sessions","session/tool-results","checkpoints","search.sqlite3","usage.sqlite3","diagnostics.jsonl","memory","skills","agents","teams","worktrees","appearance/wallpapers") if (path/sub).exists()}
         except OSError:
             total,parts=None,{}
         entries.append(dict(key=name,path=str(path),size=total,parts=parts))

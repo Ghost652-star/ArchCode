@@ -1,0 +1,127 @@
+.acFiles,
+.acFiles > div,
+.acFiles a,
+.acFiles button,
+.acViewer header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.acFiles {
+  padding: 8px;
+  flex-wrap: wrap;
+  max-height: 180px;
+  overflow: auto;
+  font-size: 13px;
+  min-width: 0;
+}
+.acFiles > div {
+  padding: 5px;
+  max-width: 100%;
+  background: var(--ac-bg-panel);
+  border: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  border-radius: 12px;
+}
+.acFiles a,
+.acFiles button,
+.acViewer button,
+.acMediaStatus button {
+  color: inherit;
+  cursor: pointer;
+  text-decoration: none;
+  background: none;
+  border: 0;
+  min-width: 0;
+}
+.acFiles span,
+.acViewer header span {
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.acFiles small {
+  display: block;
+  opacity: 0.75;
+}
+.acFiles img {
+  width: 70px;
+  height: 62px;
+  object-fit: cover;
+  border-radius: 7px;
+}
+.acViewer {
+  background: var(--ac-bg-base);
+  color: inherit;
+  width: min(1100px, 92vw);
+  border: 0;
+  border-radius: 16px;
+  padding: 14px;
+}
+.acViewer::backdrop {
+  background: #000b;
+}
+.acViewer header {
+  flex-wrap: wrap;
+  padding: 5px 0 14px;
+}
+.acViewer header span {
+  margin-right: auto;
+}
+.acViewer > div {
+  max-height: 76vh;
+  overflow: auto;
+  cursor: grab;
+  touch-action: none;
+}
+.acViewer img {
+  max-width: none;
+  display: block;
+  margin: auto;
+}
+.acDrop {
+  position: fixed;
+  inset: 12px;
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+  z-index: 500;
+  border: 2px dashed var(--ac-brand-500);
+  border-radius: 16px;
+  background: color-mix(in srgb, var(--ac-bg-base) 92%, transparent);
+}
+.acMediaStatus {
+  padding: 4px 12px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.acMediaStatus button {
+  color: var(--ac-brand-500);
+  text-decoration: underline;
+}
+
+.acVision {
+  padding: 12px 0;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.acVision summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+.acVision label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 10px 0;
+}
+.acVision :is(select, input, button) {
+  max-width: 55%;
+  border: 1px solid currentColor;
+  color: inherit;
+  background: var(--ac-bg-base);
+  padding: 5px 9px;
+  border-radius: 7px;
+  margin-right: 6px;
+}

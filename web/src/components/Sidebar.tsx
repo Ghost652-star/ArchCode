@@ -1,17 +1,19 @@
 import {
   ArrowDown, ArrowUp, ChevronRight, Ellipsis, Folder, FolderOpen, FolderPlus,
-  PanelLeftClose, PanelLeftOpen, Pencil, Pin, PinOff, Search, Settings, SquarePen, Trash2,
+  Bell, PanelLeftClose, PanelLeftOpen, Pencil, Pin, PinOff, Search, Settings, SquarePen, Trash2,
 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api'
 import type { SessionInfo } from '../types'
 import styles from './Sidebar.module.css'
+import ActivityCenter from './ActivityCenter'
 
 interface Props {
   /** 全部工作区的会话清单(各组同时展示,键 = 工作区路径)。 */
   sessionsByWs: Record<string, SessionInfo[]>
   /** 正在运行的会话 id(3s 轮询 /api/state,驱动会话行的转圈)。 */
   runningIds: string[]
+  occupiedIds?: string[]
   statusById: Record<string, { waiting: boolean; unread: boolean; failed: boolean; queued: number }>
   onError: (message: string) => void
   openWorkspace: string
@@ -100,6 +102,7 @@ function Actions({ label, children }: { label: string; children: React.ReactNode
 export default function Sidebar({
   sessionsByWs,
   runningIds,
+  occupiedIds = [],
   statusById,
   onError,
   openWorkspace,
@@ -116,6 +119,20 @@ export default function Sidebar({
   onSwitchWorkspace,
   onSessionsChanged,
 }: Props) {
+  // M7 AC-37: 全局活动中心
+  const [activityOpen, setActivityOpen] = useState(false)
+  const [activityUnread, setActivityUnread] = useState(0)
+  useEffect(() => {
+    if (!activityOpen) {
+      const timer = window.setInterval(() => {
+        void api.activitiesUnread().then(n => setActivityUnread(n)).catch(() => {})
+      }, 15000)
+      void api.activitiesUnread().then(n => setActivityUnread(n)).catch(() => {})
+      return () => window.clearInterval(timer)
+    }
+    setActivityUnread(0)
+    return undefined
+  }, [activityOpen])
   const [query, setQuery] = useState('')
   const [searchOpen, setSearchOpen] = useState(false)
   const [adding, setAdding] = useState(false)
@@ -141,6 +158,7 @@ export default function Sidebar({
   const pinnedSet = new Set(pinned)
 
   const runningSet = new Set(runningIds)
+  const occupiedSet = new Set(occupiedIds)
 
   const groupSessions = useCallback(
     (ws: string) =>
@@ -217,6 +235,11 @@ export default function Sidebar({
         <button className={styles.iconBtn} onClick={onSearchCommands} title="搜索命令、会话和文件">
           <Search size={18} />
         </button>
+        <button className={styles.iconBtn} onClick={() => setActivityOpen(true)}
+          title="活动中心：后台任务完成、失败与待处理事项" aria-label="活动中心">
+          <Bell size={18} />
+          {activityUnread > 0 && <span className={styles.activityBadge} aria-label={`${activityUnread} 条未读`}>{activityUnread > 99 ? '99+' : activityUnread}</span>}
+        </button>
         <span className={styles.railSpring} />
         <button className={styles.iconBtn} onClick={onOpenSettings} title="设置">
           <Settings size={18} />
@@ -248,6 +271,9 @@ export default function Sidebar({
           onClick={() => { setSearchOpen(!searchOpen); setQuery('') }}
         >
           <Search size={16} /> 搜索会话
+          <button className={styles.actionBtn} onClick={() => setActivityOpen(true)}>
+            <Bell size={16} /> 活动中心{activityUnread > 0 ? `（${activityUnread}）` : ''}
+          </button>
         </button>
       </div>
 
@@ -420,12 +446,13 @@ export default function Sidebar({
                               <button onClick={() => { setRenamingId(s.id); setRenameValue(s.title ?? '') }}>
                                 <Pencil size={14} />重命名会话
                               </button>
-                              <button title={running ? '运行中，无法删除' : '删除会话'} disabled={running} onClick={() => removeSession(ws, s)}>
+                              <button title={running ? '运行中，无法删除' : occupiedSet.has(s.id) ? '仍有后台任务占用，无法删除' : '删除会话'}
+                                disabled={running || occupiedSet.has(s.id)} onClick={() => removeSession(ws, s)}>
                                 <Trash2 size={14} />删除会话
                               </button>
                             </Actions>
                             <span className={styles.sessionTime} data-state={state}>
-                              {label || (running ? '运行中' : status?.queued ? `排队 ${status.queued}` : relTime(s.last_active_ms))}
+                              {label || (running ? '运行中' : occupiedSet.has(s.id) ? '后台任务中' : status?.queued ? `排队 ${status.queued}` : relTime(s.last_active_ms))}
                             </span>
                           </>
                         )}
@@ -481,6 +508,11 @@ export default function Sidebar({
           <Settings size={18} /> 设置
         </button>
       </div>
+      {activityOpen && <ActivityCenter
+        workspaces={workspaces}
+        onClose={() => setActivityOpen(false)}
+        onOpenSession={(ws, id) => { setActivityOpen(false); void onOpenSession(ws, id) }}
+      />}
     </div>
   )
 }

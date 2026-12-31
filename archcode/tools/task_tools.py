@@ -23,6 +23,12 @@ class _NoParams(BaseModel):
 
 class TaskGetParams(BaseModel):
     task_id: str
+    cursor: int | None = None
+    limit: int | None = None
+
+
+class TaskStopParams(BaseModel):
+    task_id: str
 
 
 def _elapsed(bg: BackgroundTask) -> str:
@@ -45,15 +51,24 @@ class TaskListTool(Tool):
     category = "read"
     is_concurrency_safe = True
 
-    def __init__(self, task_manager: TaskManager) -> None:
+    def __init__(self, task_manager: TaskManager, command_manager: Any = None) -> None:
         self._task_manager = task_manager
+        self._command_manager = command_manager
 
     async def execute(self, params: BaseModel) -> ToolResult:
         tasks = self._task_manager.list_tasks()
-        if not tasks:
+        rows = [_format_row(t) for t in tasks]
+        commands = self._command_manager.list_summaries() if self._command_manager is not None else []
+        for row in commands:
+            elapsed = float(row.get("elapsed") or 0)
+            span = f"{elapsed / 60:.1f}m" if elapsed >= 60 else f"{elapsed:.1f}s"
+            rows.append(f"{row['id']} | {row['name']} | {row['status']} | {span} | command")
+        if not rows:
             return ToolResult("(no background tasks)")
         header = "ID | Name | Status | Elapsed"
-        return ToolResult("\n".join([header, *(_format_row(t) for t in tasks)]))
+        if commands:
+            header += " | Kind"
+        return ToolResult("\n".join([header, *rows]))
 
 
 class TaskGetTool(Tool):
@@ -66,11 +81,18 @@ class TaskGetTool(Tool):
     category = "read"
     is_concurrency_safe = True
 
-    def __init__(self, task_manager: TaskManager) -> None:
+    def __init__(self, task_manager: TaskManager, command_manager: Any = None) -> None:
         self._task_manager = task_manager
+        self._command_manager = command_manager
 
     async def execute(self, params: BaseModel) -> ToolResult:
         p: TaskGetParams = params  # type: ignore[assignment]
+        if self._command_manager is not None:
+            formatted = self._command_manager.format_taskget(
+                p.task_id, cursor=p.cursor, limit=p.limit
+            )
+            if formatted is not None:
+                return ToolResult(formatted)
         bg = self._task_manager.get(p.task_id)
         if bg is None:
             return ToolResult(f"Unknown task ID: '{p.task_id}'. Use TaskList.", is_error=True)
@@ -89,7 +111,37 @@ class TaskGetTool(Tool):
         )
 
 
-def register_task_tools(registry: Any, task_manager: TaskManager) -> None:
-    """把两个查询工具注册进主注册表(T10 接线用)。"""
-    registry.register(TaskListTool(task_manager))
-    registry.register(TaskGetTool(task_manager))
+class TaskStopTool(Tool):
+    name = "TaskStop"
+    description = (
+        "Stop a running background command by task ID. Requires user confirmation "
+        "(command permission). Only available while a stoppable background command exists."
+    )
+    params_model = TaskStopParams
+    category = "command"
+    is_concurrency_safe = False
+    is_system_tool = False
+    dynamic_command_stop = True
+
+    def __init__(self, command_manager: Any) -> None:
+        self._command_manager = command_manager
+
+    async def execute(self, params: BaseModel) -> ToolResult:
+        p: TaskStopParams = params  # type: ignore[assignment]
+        try:
+            ok = await self._command_manager.stop(p.task_id)
+        except KeyError:
+            return ToolResult(f"Unknown task ID: '{p.task_id}'. Use TaskList.", is_error=True)
+        rec = self._command_manager.get(p.task_id)
+        status = rec.status if rec is not None else "unknown"
+        if ok:
+            return ToolResult(f"Stopped background command {p.task_id}. Current status: {status}")
+        return ToolResult(f"Could not stop task {p.task_id} (status: {status}).", is_error=True)
+
+
+def register_task_tools(registry: Any, task_manager: TaskManager, command_manager: Any = None) -> None:
+    """把任务查询工具注册进主注册表；有命令任务管理器时再注册按需可见的 TaskStop。"""
+    registry.register(TaskListTool(task_manager, command_manager))
+    registry.register(TaskGetTool(task_manager, command_manager))
+    if command_manager is not None:
+        registry.register(TaskStopTool(command_manager))

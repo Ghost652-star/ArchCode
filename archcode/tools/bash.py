@@ -8,6 +8,7 @@ import asyncio
 import logging
 import os
 import signal
+import time
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -59,13 +60,23 @@ def _windows_job(pid):
         raise
 
 
-async def _stop(proc, job):
+async def _stop(proc, job) -> bool:
+    """Terminate the managed process tree; return False if exit is unconfirmed."""
     try:
         if os.name != "nt":
             os.killpg(proc.pid, signal.SIGKILL)
         elif job is not None:
             import win32job
             win32job.TerminateJobObject(job, 1)
+        else:
+            # Job 对象不可用时的兜底：按进程树终止，避免子进程残留占用管道
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill", "/F", "/T", "/PID", str(proc.pid),
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                await asyncio.wait_for(killer.wait(), timeout=5)
+            except Exception:
+                log.warning("taskkill fallback failed", exc_info=True)
     except ProcessLookupError:
         pass
     except Exception:
@@ -75,7 +86,11 @@ async def _stop(proc, job):
             proc.kill()
         except ProcessLookupError:
             pass
-    await proc.wait()
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+        return True
+    except asyncio.TimeoutError:
+        return proc.returncode is not None
 
 
 _VERIFY = re.compile(
@@ -103,7 +118,17 @@ class Bash(Tool):
 
     class Params(BaseModel):
         command: str = Field(description="Shell command to execute")
-        timeout: int = Field(default=120, ge=1, description="Timeout in seconds (max 600)")
+        timeout: int | None = Field(
+            default=None, ge=1,
+            description="Timeout in seconds. Foreground: default 120, max 600. "
+                        "Background: default 1800, max 86400.",
+        )
+        run_in_background: bool = Field(
+            default=False,
+            description="Start as a managed background command and return a task ID immediately "
+                        "(main interactive agent only; use TaskGet/TaskStop to manage it).",
+        )
+        description: str = Field(default="", description="Short task title shown in the task panel (background only)")
 
     params_model = Params
 
@@ -111,7 +136,30 @@ class Bash(Tool):
         self._work_dir = work_dir
 
     async def execute(self, params: Params, *, abort: asyncio.Event | None = None) -> ToolResult:
-        timeout = min(params.timeout, MAX_TIMEOUT)
+        timeout = min(params.timeout or 120, MAX_TIMEOUT)
+        started_at = time.time()
+
+        def _record_effect(status: str, exit_code: int | None) -> None:
+            """AC-28: record verification results or unobservable command effects."""
+            try:
+                from archcode import verification
+                from archcode.turns import current as _turn_current
+                turn = _turn_current.get()
+                root = getattr(turn, "root", self._work_dir) if turn is not None else self._work_dir
+                tree = verification.tree_label(self._work_dir, getattr(turn, "root", None) if turn is not None else None)
+                name = command_name(params.command)
+                turn_id = getattr(turn, "id", "") if turn is not None else ""
+                session_id = Path(turn.folder).name if turn is not None and getattr(turn, "folder", None) else ""
+                if name == "Bash":
+                    verification.note_unknown(root, tree)
+                else:
+                    verification.record_command(
+                        root, tree, name, status=status, exit_code=exit_code,
+                        started_at=started_at, ended_at=time.time(),
+                        turn_id=turn_id, session_id=session_id,
+                    )
+            except Exception:
+                log.warning("verification record failed", exc_info=False)
         job = None
         windows = os.name == "nt"
         # cmd waits for one line on our private pipe until it belongs to the job.
@@ -128,7 +176,11 @@ class Bash(Tool):
         try:
             proc = await asyncio.shield(launch)
             if windows:
-                job = _windows_job(proc.pid)
+                try:
+                    job = _windows_job(proc.pid)
+                except Exception:
+                    job = None
+                    log.warning("Windows job object unavailable; using process-tree fallback")
                 proc.stdin.write(b"1\r\n")
                 await proc.stdin.drain()
                 proc.stdin.close()
@@ -137,14 +189,26 @@ class Bash(Tool):
             ready, _ = await asyncio.wait([done, waiter] if waiter else [done],
                                           timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
             if done not in ready:
-                await _stop(proc, job)
+                stopped = await _stop(proc, job)
                 if waiter in ready:
                     from archcode.turns import record
                     record("command", name=command_name(params.command), code=None, status="cancelled")
-                    return ToolResult("Command cancelled", is_error=True)
+                    _record_effect("cancelled", None)
+                    if not stopped:
+                        return ToolResult(
+                            "Command cancel requested, but process exit could not be confirmed; outcome unknown.",
+                            is_error=True, status="outcome_unknown",
+                        )
+                    return ToolResult("Command cancelled", is_error=True, status="cancelled")
                 from archcode.turns import record
                 record("command", name=command_name(params.command), code=None, status="timeout")
-                return ToolResult(f"Error: command timed out after {timeout}s", is_error=True)
+                _record_effect("timed_out", None)
+                if not stopped:
+                    return ToolResult(
+                        f"Error: command timed out after {timeout}s and process exit could not be confirmed; outcome unknown.",
+                        is_error=True, status="outcome_unknown",
+                    )
+                return ToolResult(f"Error: command timed out after {timeout}s", is_error=True, status="timed_out")
             stdout, stderr, code = done.result()
         except asyncio.CancelledError:
             if proc is None:
@@ -158,7 +222,8 @@ class Bash(Tool):
         except Exception as exc:
             if proc is not None:
                 await _stop(proc, job)
-            return ToolResult(f"Error launching or managing command: {exc}", is_error=True)
+            _record_effect("failed", None)
+            return ToolResult(f"Error launching or managing command: {exc}", is_error=True, status="failed")
         finally:
             if job is not None:
                 job.Close()
@@ -166,10 +231,16 @@ class Bash(Tool):
                 waiter.cancel()
                 await asyncio.gather(waiter, return_exceptions=True)
             if done is not None:
-                await asyncio.gather(done, return_exceptions=True)
+                # 子进程树异常残留时管道可能不关闭：有界等待后取消读取任务，避免挂起
+                try:
+                    await asyncio.wait_for(asyncio.gather(done, return_exceptions=True), timeout=2)
+                except asyncio.TimeoutError:
+                    done.cancel()
+                    await asyncio.gather(done, return_exceptions=True)
 
         from archcode.turns import record
         record("command", name=command_name(params.command), code=code, status="exited")
+        _record_effect("passed" if code == 0 else "failed", code)
         parts = []
         if stdout:
             parts.append(f"STDOUT:\n{stdout}")
@@ -179,4 +250,5 @@ class Bash(Tool):
             parts.append("(no output)")
         if code:
             parts.append(f"Exit code: {code}")
-        return ToolResult("\n".join(parts), is_error=code != 0)
+        return ToolResult("\n".join(parts), is_error=code != 0,
+                          status="failed" if code else "success")

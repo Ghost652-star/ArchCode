@@ -28,6 +28,7 @@ class ProviderConfig:
     # 上下文窗口(token);0 = 未配置,使用侧回退 131072(§13-A4)
     request_policy: dict = field(default_factory=dict)
     context_window: int = 0
+    image_input: str = "unknown"
 
     def resolve_api_key(self) -> str:
         if self.api_key:
@@ -163,6 +164,13 @@ class TeamsConfig:
 
 
 @dataclass
+class GuardConfig:
+    """M6 AC-25: repetition guard (advisory reminders only)."""
+
+    enabled: bool = True
+
+
+@dataclass
 class AppConfig:
     providers: list[ProviderConfig]
     system_prompt: str = ""
@@ -171,6 +179,7 @@ class AppConfig:
     hooks: list[dict] = field(default_factory=list)
     worktree: WorktreeConfig = field(default_factory=WorktreeConfig)
     teams: TeamsConfig = field(default_factory=TeamsConfig)
+    guard: GuardConfig = field(default_factory=GuardConfig)
 
 
 def _parse_provider(raw: dict) -> ProviderConfig:
@@ -193,6 +202,7 @@ def _parse_provider(raw: dict) -> ProviderConfig:
         thinking=bool(raw.get("thinking", False)),
         request_policy=raw.get("request_policy") or {},
         context_window=int(raw.get("context_window", 0)),
+        image_input=str((raw.get("capabilities") or {}).get("image_input","unknown")),
     )
 
 
@@ -256,6 +266,8 @@ def _load_file(path: Path, *, compression_fields: dict | None = None) -> AppConf
         fork_teammate=bool(tm_raw.get("fork_teammate", False)),
         coordinator_mode=bool(tm_raw.get("coordinator_mode", False)),
     )
+    guard_raw = raw.get("guard") or {}
+    guard = GuardConfig(enabled=bool(guard_raw.get("enabled", True)))
 
     return AppConfig(
         providers=providers,
@@ -265,6 +277,7 @@ def _load_file(path: Path, *, compression_fields: dict | None = None) -> AppConf
         hooks=hooks,
         worktree=worktree,
         teams=teams,
+        guard=guard,
     )
 
 
@@ -372,6 +385,8 @@ def load_config(
                 merged.worktree = layer.worktree
             if layer.teams != TeamsConfig():
                 merged.teams = layer.teams
+            if layer.guard != GuardConfig():
+                merged.guard = layer.guard
             merged.hooks = merged.hooks + tagged_hooks  # 追加合并,后层排后
 
     if merged is None:

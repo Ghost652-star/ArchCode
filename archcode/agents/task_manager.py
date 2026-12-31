@@ -76,6 +76,7 @@ class ProgressRecorder:
     """
 
     def __init__(self) -> None:
+        self.activity_sink = None  # M7 AC-35: 终态活动回调（Web 装配时注入）
         self.info = ProgressInfo()
         self.bg = None
 
@@ -171,6 +172,9 @@ class BackgroundTask:
     wait_started: float = 0
     waited: float = 0
     worktree: str = ""
+    turn_id: str = ""       # M7 AC-38: 归属轮次（批量停止用）
+    retry_of: str = ""      # M7 AC-44: 显式重试链（前序 task id）
+    attempt: int = 1        # 第几次尝试
 
     def update_wait(self, reason, wait):
         now = time.monotonic()
@@ -281,7 +285,8 @@ class TaskManager:
             if bg.activity:
                 bg.activity.finish(bg)
 
-    def launch(self, agent: Any, task: str, name: str = "", *, role: str = "Agent") -> str:
+    def launch(self, agent: Any, task: str, name: str = "", *, role: str = "Agent",
+               retry_of: str = "") -> str:
         """登记并以后台协程启动一个任务;立即返回 task_id(§8.2)。
 
         `agent` 需提供 `async run_to_completion(task: str) -> str`
@@ -289,6 +294,15 @@ class TaskManager:
         """
         task_id = uuid.uuid4().hex[:8]
         bg = BackgroundTask(id=task_id, name=name or task_id, agent=agent, task=task)
+        # M7 AC-38/44: 轮次归属与显式重试链（仅明确传入 retry_of 才合并）
+        from archcode.turns import current as _turn_current
+        _turn = _turn_current.get()
+        bg.turn_id = getattr(_turn, "id", "") if _turn is not None else ""
+        if retry_of:
+            prev = self._tasks.get(retry_of)
+            if prev is not None:
+                bg.retry_of = retry_of
+                bg.attempt = int(getattr(prev, "attempt", 1)) + 1
         self._tasks[task_id] = bg
         log.info("bg task launched: id=%s name=%s", task_id, bg.name)
         model = getattr(getattr(agent, "agent", agent), "_client", None)
@@ -363,7 +377,29 @@ class TaskManager:
                     )
                 if bg.activity:
                     bg.activity.finish(bg)
+                self._emit_activity(bg)
                 await self._notify_queue.put(task_id)  # 完成即通知,无论成败
+
+    def _emit_activity(self, bg) -> None:
+        """M7 AC-35: 后台子任务终态写入工作区活动存储（主循环结束后仍有效）。
+
+        记忆提取不在 TaskManager 中，天然不会产生普通任务完成提醒。
+        """
+        sink = getattr(self, "activity_sink", None)
+        if sink is None:
+            return
+        status = str(getattr(bg, "status", "") or "")
+        if status not in ("completed", "failed", "cancelled"):
+            return
+        try:
+            sink(
+                kind="task", status=status,
+                task_id=str(getattr(bg, "id", "") or ""),
+                title=str(getattr(bg, "name", "") or "子任务"),
+                summary=str(getattr(bg, "result", "") or "")[:160],
+            )
+        except Exception:
+            log.warning("activity sink failed", exc_info=True)
 
     def drain_notifications(self) -> list[BackgroundTask]:
         """主循环每轮调用:取走全部已完成任务(§9.2 注入 <task-notification>)。"""

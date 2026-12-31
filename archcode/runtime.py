@@ -23,9 +23,16 @@ from archcode.tools.tool_search import ToolSearchTool
 
 
 def build_tool_registry(work_dir: Path, protocol: str):
-    """默认工具注册中心 + ToolSearch(延迟工具搜索入口)。"""
+    """默认工具注册中心 + ToolSearch(延迟工具搜索入口) + 计划期专用 SubmitPlan。"""
+    from archcode.tools.submit_plan import SubmitPlanTool
     registry = create_default_registry(work_dir=work_dir)
     registry.register(ToolSearchTool(registry, protocol=protocol))
+    # SubmitPlan 只注册在主 Agent 注册表中；schema 与执行仅在计划模式开放，
+    # 不计入默认 15 个工具。
+    registry.register(SubmitPlanTool())
+    # M6 AC-30: 延迟发现工具；默认授权关闭不可见、不可调用。
+    from archcode.tools.session_search import SessionSearchTool
+    registry.register(SessionSearchTool(work_dir))
     return registry
 
 
@@ -61,7 +68,7 @@ def _wire_skills(agent: Agent, tool_registry, work_dir: Path) -> SkillExecutor:
     return executor
 
 
-def _wire_agents(config, agent: Agent, tool_registry, work_dir: Path, skill_executor=None) -> None:
+def _wire_agents(config, agent: Agent, tool_registry, work_dir: Path, skill_executor=None, command_manager=None, resources=None) -> None:
     """创建 AgentLoader / TaskManager / AgentTool 并接线(sub-agent-design §11/§13)。
 
     - loader 扫描三层 agent 定义,诊断打 stderr;
@@ -88,7 +95,11 @@ def _wire_agents(config, agent: Agent, tool_registry, work_dir: Path, skill_exec
     task_manager = TaskManager()
     # worktree 隔离:per work_dir 单例,启动时捡回未结束的会话(§2.7);
     # 后台清理任务由事件循环就绪处惰性启动(manager.ensure_cleanup_task)
-    worktree_manager = WorktreeManager(work_dir)
+    # M7 AC-32: 共享仓库级资源协调（锁/账本/清理任务/Team 写协调）
+    if resources is None:
+        from archcode.workspace_resources import resources_for
+        resources = resources_for(work_dir)
+    worktree_manager = WorktreeManager(work_dir, resources=resources)
     worktree_manager.restore_session()
     worktree_config = getattr(config, "worktree", None)
     if worktree_config is not None:
@@ -99,7 +110,8 @@ def _wire_agents(config, agent: Agent, tool_registry, work_dir: Path, skill_exec
     # teams:per work_dir 单例(落点项目级,agent-teams-design §4.1)
     from archcode.teams import TeamManager
 
-    team_manager = TeamManager(teams_dir(work_dir), worktree_manager=worktree_manager)
+    team_manager = TeamManager(teams_dir(work_dir), worktree_manager=worktree_manager,
+                               write_lock=resources.team_lock)
     agent._team_manager = team_manager
     teams_config = getattr(config, "teams", None)
 
@@ -120,11 +132,21 @@ def _wire_agents(config, agent: Agent, tool_registry, work_dir: Path, skill_exec
         team_manager=team_manager,
         teams_config=teams_config,
     )
+    if command_manager is None and isinstance(agent, Agent):
+        command_manager = getattr(agent, "_command_tasks", None)
     tool_registry.register(agent_tool)
     tool_registry.register(TeamCreateTool(team_manager, teams_config, registry=tool_registry))
     tool_registry.register(TeamDeleteTool(team_manager))
-    register_task_tools(tool_registry, task_manager)
+    register_task_tools(tool_registry, task_manager, command_manager)
 
+    if command_manager is not None and hasattr(command_manager, "has_active_for_worktree"):
+        try:
+            def _busy(name, _wtm=worktree_manager, _cm=command_manager):
+                return _cm.has_active_for_worktree(str(_wtm.worktree_dir / str(name)))
+            worktree_manager.busy_check = _busy
+            resources.register_busy_check(_busy)
+        except Exception:
+            pass
     agent._agent_loader = loader
     agent._background_notifier = make_background_notifier(task_manager)
     agent._task_manager = task_manager  # Web 端任务面板的只读数据源
@@ -144,7 +166,7 @@ def build_agent_sync(config, work_dir: Path, tool_registry) -> Agent:
         work_dir=str(work_dir),
         extra=config.system_prompt,
     )
-    return Agent(
+    agent = Agent(
         client=create_client(provider),
         system_prompt=system_prompt,
         tool_registry=tool_registry,
@@ -153,24 +175,30 @@ def build_agent_sync(config, work_dir: Path, tool_registry) -> Agent:
         compression=config.compression,
         instruction_loader=InstructionDocumentLoader(),
     )
+    from archcode.command_tasks import CommandTaskManager
+    agent._command_tasks = CommandTaskManager(work_dir)
+    guard = getattr(config, "guard", None)
+    if guard is not None:
+        agent.guard_enabled = bool(getattr(guard, "enabled", True))
+    return agent
 
 
-def wire_all(config, work_dir: Path, agent: Agent, tool_registry) -> SkillExecutor:
+def wire_all(config, work_dir: Path, agent: Agent, tool_registry, resources=None) -> SkillExecutor:
     """hooks + skills + agents 三段接线(顺序与既有分支一致)。"""
     _wire_hooks(config, work_dir, agent)
     skill_executor = _wire_skills(agent, tool_registry, work_dir)
-    _wire_agents(config, agent, tool_registry, work_dir, skill_executor)
+    _wire_agents(config, agent, tool_registry, work_dir, skill_executor, resources=resources)
     return skill_executor
 
 
-def build_agent_runtime(config, work_dir: Path, protocol: str):
+def build_agent_runtime(config, work_dir: Path, protocol: str, resources=None):
     """一键装配:registry + agent + 全部接线。
 
     Returns: (tool_registry, agent, skill_executor)
     """
     tool_registry = build_tool_registry(work_dir, protocol)
     agent = build_agent_sync(config, work_dir, tool_registry)
-    skill_executor = wire_all(config, work_dir, agent, tool_registry)
+    skill_executor = wire_all(config, work_dir, agent, tool_registry, resources=resources)
     return tool_registry, agent, skill_executor
 
 

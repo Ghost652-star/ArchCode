@@ -45,6 +45,11 @@ class PathSandbox:
 
     def target(self, path: str, *, read_result: bool = False) -> Path:
         """Resolve existing ancestors (including links) and normalize missing suffixes."""
+        if path.lower().startswith("attachment:"):
+            from archcode.attachments.vision import resolve_link
+            if read_result:
+                return resolve_link(path)
+            raise ValueError("附件仅允许 ReadFile 读取")
         if path.lower().startswith("memory:"):
             scope, _, relative = path.removeprefix("memory://").partition("/")
             if read_result and self.memory_resolver and scope in ("user", "project"):
@@ -56,6 +61,9 @@ class PathSandbox:
         if not p.is_absolute():
             p = self.project_root / p
         resolved = p.resolve()
+        from archcode.paths import project_data_dir
+        if resolved.is_relative_to((project_data_dir(self.project_root) / "attachments").resolve()):
+            raise ValueError("附件存储仅允许通过授权链接访问")
         if resolved == self.plan_target:
             return resolved
         if (read_result and self.result_dir is not None and resolved.parent == self.result_dir

@@ -7,14 +7,16 @@ import { gitStatus, type GitStatus } from '../gitApi'
 import type { useActivity } from '../hooks/useActivity'
 import type { ContextInfo, Item, TodoItem, UsageTotal } from '../types'
 import { CopyButton } from './CodeBlock'
+import { Markdown } from './ChatItems'
 import { extractDiff } from './DiffBlock'
 import { fileGroups, isActive, planPreview, taskGroups, usageColor, type Task, type Compression, type FileAccess } from './overviewData'
+import type { PlanInfo } from '../types'
 import s from './SessionOverview.module.css'
 
 import Reports from './Reports'
 import Studio from './Studio'
 interface Props {
-  onBranch:(id:string,text:string)=>void
+  onBranch:(id:string,text:string,files?:import('../components/Attachments').Attachment[])=>void
   parentSession?:string
   onParent?:()=>void
   activity: ReturnType<typeof useActivity>
@@ -25,6 +27,7 @@ interface Props {
   context: ContextInfo | null
   usage: UsageTotal | null
   initialPage: string
+  plan?: PlanInfo | null
   pinned: boolean
   canPin: boolean
   onPin: () => void
@@ -45,6 +48,7 @@ const labels: Record<string, string> = {
   cancelling: '正在取消', finalizing: '正在收尾',
   running: '运行中', completed: '已完成', failed: '失败', interrupted: '已中断',
   waiting: '等待确认', pending: '待处理', queued: '排队中', rate_limited:'限流等待', retrying:'等待重试', cancelled: '已取消',
+  starting: '启动中', created: '已创建', timed_out: '已超时', outcome_unknown: '结果未知',
 }
 const fileLabels = { reference: '用户引用', read: '已读取', write: '已修改' }
 const nameOf = (path: string) => path.replaceAll('\\', '/').split('/').pop() || path
@@ -116,6 +120,50 @@ function Plan({ todos, more }: { todos: TodoItem[]; more?: () => void }) {
   </section>
 }
 
+function CommandTaskDetail({ sessionId, task, refresh, revision }: { sessionId: string; task: Task; refresh: () => void; revision: number }) {
+  const [output, setOutput] = useState('')
+  const [meta, setMeta] = useState<{ status?: string; truncated?: boolean; total_bytes?: number }>({})
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const active = isActive(task)
+  useEffect(() => {
+    let stopped = false
+    async function load() {
+      try {
+        const res = await jsonFetch<{ output: string; status: string; truncated: boolean; total_bytes: number }>(
+          `/api/tasks/${encodeURIComponent(task.id)}/output?` + new URLSearchParams({ session_id: sessionId, limit: '16000' }))
+        if (!stopped) { setOutput(res.output); setMeta(res); setError('') }
+      } catch (e) { if (!stopped) setError(e instanceof Error ? e.message : String(e)) }
+    }
+    void load()
+    const timer = active ? window.setInterval(load, 1200) : undefined
+    return () => { stopped = true; if (timer) clearInterval(timer) }
+  }, [sessionId, task.id, task.status, active, revision])
+  async function stopTask() {
+    if (!window.confirm('停止后台命令「' + task.name + '」？')) return
+    setBusy(true)
+    try {
+      await jsonFetch(`/api/tasks/${encodeURIComponent(task.id)}/cancel?` + new URLSearchParams({ session_id: sessionId }), { method: 'POST' })
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)) }
+    finally { setBusy(false); refresh() }
+  }
+  return <div className="turnReport">
+    <p><b>{task.title || task.name}</b> <small>后台命令 · {labels[task.status] ?? task.status}</small></p>
+    <p className="opHint">
+      任务 ID {task.id} · 运行 {elapsed(task.elapsed)}{task.exit_code != null ? ' · 退出码 ' + task.exit_code : ''}
+      {typeof meta.total_bytes === 'number' ? ' · 输出 ' + fmtInt(meta.total_bytes) + ' 字节' : ''}
+    </p>
+    {meta.truncated && <p className="opHint">命令输出超过日志上限（10 MiB），较早内容已截断。</p>}
+    {error && <p role="alert">{error}</p>}
+    <div className="studioToolbar">
+      <button type="button" onClick={() => { void navigator.clipboard.writeText(output); }}>复制已显示输出</button>
+      {active && <button type="button" disabled={busy} onClick={() => void stopTask()}>停止命令</button>}
+      <button type="button" onClick={refresh}>刷新</button>
+    </div>
+    <pre className="opPreview" style={{ whiteSpace: 'pre-wrap', maxHeight: '50vh', overflow: 'auto' }}>{output || (active ? '等待输出…' : '(无输出)')}</pre>
+  </div>
+}
+
 function TaskList({ tasks, select }: { tasks: Task[]; select: (task: Task) => void }) {
   if (!tasks.length) return <p>本次会话暂无子智能体任务。</p>
   return <>{taskGroups(tasks).map(({ title, rows }) =>
@@ -127,10 +175,10 @@ function TaskList({ tasks, select }: { tasks: Task[]; select: (task: Task) => vo
           style={{paddingLeft: 7 + Math.min(depth, 3) * 14}}>
           <Avatar task={task}/>
           <span className={s.grow}>
-            <b className={s.cut}>{task.name}</b>
+            <b className={s.cut}>{task.name}{task.retry_of && " · 第 "+task.attempt+" 次尝试"}</b>
             {parent && <small className={s.cut}>来自 {parent.name}</small>}
             <span className={s.clamp}>{isActive(task) && task.activity || task.task || task.role}</span>
-            <small>{[task.model, labels[task.phase ?? ''] ?? labels[task.status], elapsed(task.elapsed), task.tool_calls != null && task.tool_calls + ' 次调用'].filter(Boolean).join(' · ')}</small>
+            <small>{[task.kind === 'command' ? '后台命令' : null, task.model, labels[task.phase ?? ''] ?? labels[task.status], elapsed(task.elapsed), task.tool_calls != null && task.tool_calls + ' 次调用', task.kind === 'command' && task.exit_code != null ? '退出码 ' + task.exit_code : null].filter(Boolean).join(' · ')}</small>
           </span>
           <ChevronRight size={14}/>
         </button>
@@ -316,6 +364,130 @@ function Files({ files, open, full }: { files: FileAccess[]; open: Props['onFile
   </>
 }
 
+function PlanSummary({ plan, todos }: { plan: PlanInfo | null; todos: TodoItem[] }) {
+  if (!plan?.plan_id) return null
+  const status = plan.status ?? ''
+  if (!plan.steps?.length && !['review', 'executing', 'paused'].includes(status)) return null
+  const steps = plan.steps ?? []
+  const clean = (c: string) => c.replace(/^\s*\d+\s*[.、)）]\s*/, '').trim()
+  const states = steps.map((step, i) => {
+    const target = step.trim()
+    const hit = todos.find(t => {
+      const c = clean(t.content)
+      return c === target || t.content.includes(target) || (target.length >= 4 && c.length > 0 && target.includes(c))
+    })
+    return hit?.status === 'completed' ? 'completed' : hit?.status === 'in_progress' ? 'running' : 'pending'
+  })
+  const done = states.filter(s => s === 'completed').length
+  const labels: Record<string, string> = {
+    drafting: '制定中', review: '等待审阅', approved: '已批准', executing: '实施中',
+    paused: '已暂停', completed: '已完成', cancelled: '已取消',
+  }
+  return <section>
+    <Heading hint={steps.length ? `${done}/${steps.length}` : undefined}>计划</Heading>
+    <div className="planOverview">
+      <div className="planOverviewHead">
+        <b>{plan.title || '实施计划'}</b>
+        <small>{labels[status] ?? status}</small>
+      </div>
+      {steps.length > 0 && <div className="progress"><i style={{ width: fmtPercent(steps.length ? done / steps.length : 0) }}/></div>}
+      {steps.slice(0, 5).map((step, i) =>
+        <div className="todo" key={i} data-state={states[i] === 'completed' ? 'completed' : states[i] === 'running' ? 'in_progress' : 'pending'}>
+          <span className="planStepMark" aria-hidden>{states[i] === 'completed' ? '✓' : states[i] === 'running' ? '●' : '○'}</span>
+          <span>{step}</span>
+        </div>)}
+    </div>
+  </section>
+}
+
+function fmtArtifactSize(n?: number) {
+  if (n == null) return ''
+  if (n < 1024) return n + ' B'
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB'
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB'
+  return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB'
+}
+
+interface ArtifactRow { id: string; name: string; rel_path: string; worktree?: string; status: string; size?: number; source?: string }
+
+const ARTIFACT_STATUS: Record<string, string> = {
+  available: '可用', modified: '文件已变化', missing: '文件已删除', unavailable: '工作树不可用',
+}
+const ARTIFACT_IMAGE = /\.(png|jpe?g|webp|gif|bmp)$/i
+
+/** M6 AC-29: deliverables list in the session overview (records only, files are never deleted). */
+function Artifacts({ sessionId, refreshVersion }: { sessionId: string; refreshVersion?: number }) {
+  const [items, setItems] = useState<ArtifactRow[]>([])
+  const [preview, setPreview] = useState<{ art: ArtifactRow; text?: string } | null>(null)
+  const [error, setError] = useState('')
+  const [tick, setTick] = useState(0)
+  useEffect(() => {
+    const controller = new AbortController()
+    const load = () => jsonFetch<{ artifacts: ArtifactRow[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/artifacts`, { signal: controller.signal })
+      .then(r => { if (!controller.signal.aborted) { setItems(r.artifacts); setError('') } })
+      .catch(e => { if (!controller.signal.aborted) setError(e instanceof Error ? e.message : String(e)) })
+    void load()
+    const onEvent = () => { void load() }
+    window.addEventListener('archcode-artifacts', onEvent)
+    return () => { controller.abort(); window.removeEventListener('archcode-artifacts', onEvent) }
+  }, [sessionId, refreshVersion, tick])
+  if (!items.length && !error) return null
+  const contentUrl = (a: ArtifactRow, download = false) =>
+    `/api/artifacts/${encodeURIComponent(a.id)}/content?` +
+    new URLSearchParams({ session_id: sessionId, ...(download ? { download: '1' } : {}) })
+  async function open(a: ArtifactRow) {
+    setError('')
+    const name = a.name.toLowerCase()
+    if (ARTIFACT_IMAGE.test(name) || name.endsWith('.svg') || name.endsWith('.pdf')) { setPreview({ art: a }); return }
+    try {
+      const res = await fetch(contentUrl(a))
+      if (!res.ok) throw new Error((await res.text()) || ('HTTP ' + res.status))
+      setPreview({ art: a, text: await res.text() })
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)) }
+  }
+  async function remove(a: ArtifactRow) {
+    if (!window.confirm(`移除交付物记录「${a.name}」？不会删除磁盘上的文件。`)) return
+    try {
+      await jsonFetch(`/api/artifacts/${encodeURIComponent(a.id)}?` + new URLSearchParams({ session_id: sessionId }), { method: 'DELETE' })
+      setItems(list => list.filter(x => x.id !== a.id))
+      if (preview?.art.id === a.id) setPreview(null)
+    } catch (e) { setError(e instanceof Error ? e.message : String(e)) }
+  }
+  return <section>
+    <Heading hint={items.length}>交付物</Heading>
+    {error && <p role="alert" className="opHint">{error}</p>}
+    <div className="artifactList">
+      {items.map(a => <div className="artifactRow" key={a.id} data-status={a.status}>
+        <span className="artifactName" title={a.rel_path}>{a.name}
+          <small>{fmtArtifactSize(a.size)} · {ARTIFACT_STATUS[a.status] ?? a.status}
+            {a.worktree ? ' · ' + a.worktree : ''}{a.source === 'user' ? ' · 用户添加' : a.source === 'build' ? ' · 构建产物' : ''}</small>
+        </span>
+        <span className="artifactActions">
+          <button type="button" onClick={() => void open(a)}>预览</button>
+          <a href={contentUrl(a, true)} download={a.name}>下载</a>
+          <button type="button" onClick={() => { void navigator.clipboard.writeText(a.rel_path) }}>复制路径</button>
+          <button type="button" onClick={() => void remove(a)}>移除</button>
+        </span>
+      </div>)}
+    </div>
+    {preview && <div className="artifactModal" role="dialog" aria-label="交付物预览">
+      <div className="planOverviewHead">
+        <b>{preview.art.name}</b>
+        <button type="button" onClick={() => setPreview(null)}>关闭</button>
+      </div>
+      <p className="opHint">{preview.art.rel_path} · {ARTIFACT_STATUS[preview.art.status] ?? preview.art.status} · 静态预览，不执行脚本或可执行文件</p>
+      {ARTIFACT_IMAGE.test(preview.art.name) || preview.art.name.toLowerCase().endsWith('.svg')
+        ? <img className="artifactImage" src={contentUrl(preview.art)} alt={preview.art.name} />
+        : preview.art.name.toLowerCase().endsWith('.pdf')
+          ? <p className="opHint"><a href={contentUrl(preview.art, true)} download={preview.art.name}>下载 PDF 查看</a></p>
+          : /\.(md|markdown)$/i.test(preview.art.name)
+            ? <div className="artifactText"><Markdown text={preview.text ?? ''} /></div>
+            : <pre className="artifactText">{preview.text ?? ''}</pre>}
+    </div>}
+  </section>
+}
+
 export default function SessionOverview(props: Props) {
   const { initialPage, onPin, pinned, canPin, onClose, activity, workspace, sessionId, todos,
     context, usage, onFile, items, refreshVersion } = props
@@ -355,6 +527,25 @@ export default function SessionOverview(props: Props) {
   const agents = () => navigate('agents')
   const selectTask = (task: Task) => { setSelected(task.id); navigate('detail') }
   const finishedTasks = tasks.filter(t => !isActive(t)).length
+  const [stoppingBatch, setStoppingBatch] = useState(false)
+  const [batchMessage, setBatchMessage] = useState('')
+  async function stopBatch(scope: 'turn' | 'session') {
+    const label = scope === 'turn' ? '本轮关联任务' : '当前会话全部任务'
+    if (!window.confirm(`确认停止${label}？运行中的子智能体与后台命令会被请求停止；停止结果逐项反馈。`)) return
+    setStoppingBatch(true); setBatchMessage('')
+    try {
+      const res = await jsonFetch<{ results: Array<{ id: string; kind: string; requested: boolean; stop_result?: string; error?: string }> }>(
+        `/api/tasks/cancel-batch`, { method: 'POST', body: JSON.stringify({ session_id: sessionId, scope }) })
+      const failed = res.results.filter(r => !r.requested || r.stop_result === 'unknown' || r.error)
+      setBatchMessage(`已请求停止 ${res.results.length} 个任务` +
+        (failed.length ? `；${failed.length} 个失败或结果未知（${failed.map(f => f.id.slice(0, 8)).join('、')}）` : '，全部确认'))
+      refresh()
+    } catch (e) {
+      setBatchMessage('批量停止失败：' + (e instanceof Error ? e.message : String(e)))
+    } finally {
+      setStoppingBatch(false)
+    }
+  }
   async function clearFinishedTasks() {
     if (!finishedTasks || clearing) return
     if (!window.confirm(`清除 ${finishedTasks} 条已结束的子智能体记录？运行中的任务、其他历史记录和会话消息不受影响。`)) return
@@ -398,6 +589,8 @@ export default function SessionOverview(props: Props) {
         {props.parentSession && <div className="opHint">此会话从原会话 {props.parentSession.slice(0, 8)} 创建的分支继续，不会自动修改磁盘文件。
           {props.onParent && <button type="button" onClick={props.onParent}>返回原会话</button>}</div>}
         <Reports key={sessionId} id={sessionId} branch={props.onBranch}/>
+        <PlanSummary plan={props.plan ?? null} todos={todos}/>
+        <Artifacts sessionId={sessionId} refreshVersion={refreshVersion}/>
         {todos.length > 0 && <Plan todos={todos} more={() => navigate('plan')}/>}
         {tasks.length > 0 && <section>
           <Heading hint={tasks.length} action={agents}>子智能体</Heading>
@@ -405,7 +598,7 @@ export default function SessionOverview(props: Props) {
             <button className={s.line} key={task.id} onClick={() => selectTask(task)}>
               <Avatar task={task}/>
               <span className={s.grow}>
-                <b className={s.cut}>{task.name}</b>
+                <b className={s.cut}>{task.name}{task.retry_of && " · 第 "+task.attempt+" 次尝试"}</b>
                 <small className={s.cut}>{task.activity || task.task || task.role}</small>
               </span>
               <small className={s.taskState} data-status={task.status}>{labels[task.phase ?? ''] ?? labels[task.status] ?? task.status}</small>
@@ -440,10 +633,19 @@ export default function SessionOverview(props: Props) {
           </button>}
         </div>
         {clearError && <p role="alert" className="opHint">清除失败：{clearError}</p>}
-        <Studio tasks={tasks} select={selectTask}><TaskList tasks={tasks} select={selectTask}/></Studio>
+        <div className="taskCleanBar">
+          <small>统一任务控制：停止仅影响当前会话；批量操作逐项返回结果。</small>
+          <button type="button" disabled={stoppingBatch} onClick={()=>stopBatch('turn')}>停止本轮任务</button>
+          <button type="button" disabled={stoppingBatch} onClick={()=>stopBatch('session')}>停止全部任务</button>
+        </div>
+        {batchMessage && <p role="status" className="opHint">{batchMessage}</p>}
+        <Studio tasks={tasks.filter(t => t.kind !== 'command')} select={selectTask} workspace={workspace}><TaskList tasks={tasks} select={selectTask}/></Studio>
       </>}
       {page === 'detail' && (task
-        ? <TaskDetail task={task} sessionId={sessionId} refresh={refresh} revision={revision}/>
+        ? (task.kind === 'command'
+          ? <CommandTaskDetail task={task} sessionId={sessionId} refresh={refresh} revision={revision}/>
+          : <><AttemptHistory task={task} tasks={tasks} select={selectTask}/>
+              <TaskDetail key={task.id} task={task} sessionId={sessionId} refresh={refresh} revision={revision}/></>)
         : <p>找不到当前任务记录。</p>)}
       {page === 'context' && <ContextDetails context={context} usage={usage} compressions={compressions.length} more={history}/>}
       {page === 'compressions' && <CompressionList rows={compressions}/>}
@@ -453,3 +655,23 @@ export default function SessionOverview(props: Props) {
   </div>
 }
 
+
+function AttemptHistory({task,tasks,select}:{task:Task;tasks:Task[];select:(t:Task)=>void}){
+  const chain = new Set([task.id])
+  for(let row:Task|undefined=task;row?.retry_of&&!chain.has(row.retry_of);){
+    chain.add(row.retry_of)
+    row=tasks.find(t=>t.id===row?.retry_of)
+  }
+  for(let prev=0; prev!==chain.size;){
+    prev=chain.size
+    for(const t of tasks) if(t.retry_of&&chain.has(t.retry_of)) chain.add(t.id)
+  }
+  if(chain.size<2)return null
+  return <section><h4>执行尝试</h4>
+    {task.retry_of&&!tasks.some(t=>t.id===task.retry_of)&&<small>前序记录已清理</small>}
+    {tasks.filter(t=>chain.has(t.id)).sort((a,b)=>(a.attempt??1)-(b.attempt??1)).map(t=>
+      <button className={s.line} key={t.id} disabled={t.id===task.id} onClick={()=>select(t)}>
+        第 {t.attempt??1} 次 · {labels[t.status]??t.status} · {t.model} · {elapsed(t.elapsed)}
+      </button>)}
+  </section>
+}

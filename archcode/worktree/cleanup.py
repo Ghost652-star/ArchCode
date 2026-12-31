@@ -47,8 +47,12 @@ async def cleanup_stale_worktrees(manager: WorktreeManager, cutoff_hours: int) -
         # 第 1 层:只清系统创建的临时 worktree;用户命名的永不自动清理
         if not _is_ephemeral(name):
             continue
-        # 第 2 层:当前会话正用着的不动
+        # 第 2 层:当前会话正用着的不动（含 AC-32 共享使用者登记——
+        # 任何会话登记在用的副本都不清理）
         if manager.current_session and manager.current_session.worktree_name == name:
+            continue
+        resources = getattr(manager, "resources", None)
+        if resources is not None and resources.users_of(name):
             continue
         # 第 3 层:未过期的不动
         try:
@@ -66,19 +70,23 @@ async def cleanup_stale_worktrees(manager: WorktreeManager, cutoff_hours: int) -
         if has_unpushed_commits(str(entry)):
             continue
 
+        busy = getattr(manager, "busy_check", None)
+        if callable(busy):
+            try:
+                if busy(name):
+                    continue
+            except Exception:
+                pass
         try:
             async with manager.lock:
-                wt = manager.active.get(name)
-                if wt is not None:
-                    await manager._remove_worktree(name, wt)
-                else:
-                    # 崩溃孤儿:不在账本里,直接走 git
-                    r = await manager._run_git(["worktree", "remove", "--force", str(entry)])
-                    if r.returncode != 0:
-                        logger.warning("孤儿 worktree 删除失败: %s", r.stderr.strip())
-                        continue
-                    await asyncio.sleep(0.1)
-                    await manager._run_git(["branch", "-D", f"worktree-{name}"])
+                from archcode.worktree.models import Worktree
+                record = manager.load_baseline(name)
+                if not record or record.get("retained") or not record.get("base_commit"):
+                    continue
+                if has_worktree_changes(str(entry), record["base_commit"]) or has_unpushed_commits(str(entry)):
+                    continue
+                wt = manager.active.get(name) or Worktree(name, str(entry), f"worktree-{name}", "HEAD", record["base_commit"])
+                await manager._remove_worktree(name, wt)
             removed += 1
             logger.info("后台清理删除过期 worktree: %s", name)
         except Exception as e:  # 单条失败继续下一条(best-effort)

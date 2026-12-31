@@ -168,17 +168,21 @@ class ToolRegistry:
         """返回所有已注册的工具实例。"""
         return list(self._tools.values())
 
-    def get_all_schemas(self, protocol: str = "anthropic") -> list[dict[str, Any]]:
+    def get_all_schemas(self, protocol: str = "anthropic", *, include_plan_only: bool = False) -> list[dict[str, Any]]:
         """返回所有启用工具的 schema 列表,自动过滤延迟加载。
 
         - anthropic:返回 [{name, description, input_schema}]
         - openai / openai-compat:返回 [{type: function, ...}]
 
         延迟工具(should_defer=True)未发现(discovered)时跳过。
+        计划阶段专用工具(plan_only,如 SubmitPlan)默认不返回,由主 Agent
+        在计划模式下显式 include_plan_only=True 暴露;默认工具数量不变。
         """
         schemas: list[dict[str, Any]] = []
         for name, tool in self._tools.items():
             if name in self._disabled:
+                continue
+            if getattr(tool, "plan_only", False) and not include_plan_only:
                 continue
             if getattr(tool, "should_defer", False) and name not in self._discovered:
                 continue

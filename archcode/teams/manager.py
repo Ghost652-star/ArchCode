@@ -7,9 +7,11 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import re
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,21 @@ from archcode.teams.shared_task import SharedTaskStore
 
 logger = logging.getLogger(__name__)
 
+def _coordinated_write(name_arg: int = 0):
+    """M7 AC-32: Team 持久化写协调装饰器（进程内锁 + 跨进程锁文件）。"""
+
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(self, *args, **kwargs):
+            team_name = args[name_arg] if len(args) > name_arg else ""
+            with self._transaction(team_name):
+                return fn(self, *args, **kwargs)
+        return wrapper
+
+    return deco
+
+
+
 
 class TeamManager:
     """per work_dir 单例(装配层构造)。teams_dir 由 paths.teams_dir 提供。"""
@@ -30,12 +47,38 @@ class TeamManager:
         teams_dir: str | Path,
         lead_agent_id: str = "lead",
         worktree_manager: Any = None,
+        write_lock: Any = None,
     ) -> None:
         self._base = Path(teams_dir)
         self._lead_agent_id = lead_agent_id
         self.registry = AgentNameRegistry()
         # 删队动作序第②步用(§4.5/§6.5):清队员 worktree 副本;None = 未装配(测试/降级)
         self._worktree_manager = worktree_manager
+        # M7 AC-32: 并发写协调——进程内 RLock（可共享自 WorkspaceResources）+ 盘上锁文件
+        self._write_lock = write_lock or threading.RLock()
+
+    def _transaction(self, name: str):
+        """Team 持久化写事务：进程内锁 + 跨进程锁文件。"""
+        from archcode.workspace_resources import CrossProcessLock
+
+        team_lock = self._write_lock
+
+        # 直接内联实现，避免上面的复杂封装：
+        class _TxSimple:
+            def __enter__(self_inner):
+                team_lock.acquire()
+                self_inner._cp = CrossProcessLock(
+                    self._base / f".{name}.write.lock", timeout=5.0)
+                self_inner._cp.__enter__()
+                return self_inner
+
+            def __exit__(self_inner, *exc):
+                try:
+                    self_inner._cp.__exit__(*exc)
+                finally:
+                    team_lock.release()
+
+        return _TxSimple()
 
     # ------------------------------------------------------------------
     # 目录与配置
@@ -108,9 +151,11 @@ class TeamManager:
         tmp.replace(p)
 
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
     # 建队 / 删队(§6.1/§6.5)
     # ------------------------------------------------------------------
 
+    @_coordinated_write(0)
     def create_team(self, name: str, description: str = "", default_agent_type: str = "") -> Team:
         """建队;同名自动追加序号(§4.5)。目录三件套就位 + lead 注册。"""
         final = name
@@ -177,6 +222,7 @@ class TeamManager:
     # 花名册与消息投递
     # ------------------------------------------------------------------
 
+    @_coordinated_write(0)
     def register_teammate(self, name: str, teammate: Teammate) -> Team:
         """spawn 六步的第 6 步:队员登记进花名册 + 名称注册表。"""
         team = self._load(name)
@@ -189,6 +235,7 @@ class TeamManager:
         self.registry.register(teammate.name, teammate.agent_id)
         return team
 
+    @_coordinated_write(0)
     def mark_teammate_state(self, team_name: str, teammate_name: str, is_active: bool) -> None:
         """队员忙闲标记(投影的落盘面;恢复/重启时由任务表重算,§4.4)。"""
         team = self._load(team_name)

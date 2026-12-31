@@ -36,12 +36,23 @@ _BOUNDARY_ASSISTANT = {
 _FILE_COLUMNS = ("id", "size", "stamp", "pos", "head")
 
 
+def searchable_text(row):
+    body = row.get("content")
+    if not isinstance(body, str):
+        return ""
+    if row.get("type") == "user" and isinstance(row.get("attachments"), list):
+        names = [r["name"] for r in row["attachments"] if isinstance(r,dict) and isinstance(r.get("name"),str)]
+        if names:
+            return "\n".join([body, *names]).strip()
+    return body
+
+
 def visible_record(row: dict) -> bool:
     """Only user-visible message bodies enter the index."""
     if not isinstance(row, dict):
         return False
     kind = row.get("type")
-    body = row.get("content")
+    body = searchable_text(row)
     if not isinstance(body, str) or not body.strip():
         return False
     if kind == "assistant":
@@ -190,7 +201,7 @@ def _search(db, manager, query, limit, rebuild):
                         if visible_record(row):
                             db.execute(
                                 "INSERT INTO messages(body, sid, pos, ts) VALUES (?,?,?,?)",
-                                (row["content"], sid, start, row.get("ts")),
+                                (searchable_text(row), sid, start, row.get("ts")),
                             )
             except OSError:
                 continue
@@ -245,8 +256,10 @@ def _search(db, manager, query, limit, rebuild):
     return hits
 
 
-def read_message(manager, sid: str, offset: int) -> str | None:
-    """Read the indexed visible message at a byte offset (read-only)."""
+def read_row(manager, sid: str, offset: int) -> dict | None:
+    """Read one raw record at a byte offset (read-only)."""
+    if not isinstance(sid, str) or not sid or Path(sid).name != sid:
+        return None
     path = manager.sessions_dir / f"{sid}.jsonl"
     try:
         with path.open("rb") as stream:
@@ -255,6 +268,14 @@ def read_message(manager, sid: str, offset: int) -> str | None:
                 return None
             line = stream.readline()
             row = json.loads(line)
-        return row["content"] if visible_record(row) else None
+        return row if isinstance(row, dict) else None
     except (OSError, ValueError, KeyError, TypeError, OverflowError):
         return None
+
+
+def read_message(manager, sid: str, offset: int) -> str | None:
+    """Read the indexed visible message at a byte offset (read-only)."""
+    row = read_row(manager, sid, offset)
+    if row is None:
+        return None
+    return searchable_text(row) if visible_record(row) else None

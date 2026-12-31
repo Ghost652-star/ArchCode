@@ -5,6 +5,7 @@ v0.2 不做 defer 机制,Tool 上没有 should_defer 字段。
 
 from __future__ import annotations
 
+import time as _time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -18,6 +19,24 @@ MAX_OUTPUT_CHARS = 10000
 ToolCategory = Literal["read", "write", "command"]
 
 
+class ToolCancelled(Exception):
+    """Raised by a tool when it observed a cooperative cancellation request."""
+
+
+class ToolTimeout(Exception):
+    """Raised by a tool when it exceeded its cooperative time budget."""
+
+
+def runtime_check(tool) -> None:
+    """Cooperative cancellation/timeout check for read and search loops."""
+    abort = getattr(tool, "_abort", None)
+    if abort is not None and abort.is_set():
+        raise ToolCancelled("cancelled")
+    deadline = getattr(tool, "_deadline", None)
+    if deadline is not None and _time.monotonic() > deadline:
+        raise ToolTimeout("timeout")
+
+
 @dataclass
 class ToolResult:
     """工具执行结果。所有工具的 execute() 必须返回这个类型。
@@ -27,6 +46,11 @@ class ToolResult:
 
     output: str
     is_error: bool = False
+    # M6: structured execution status (success/failed/cancelled/timed_out/
+    # outcome_unknown); empty = legacy callers, treat as failed/success by is_error.
+    status: str = ""
+    # M6 AC-25: advisory repetition-guard metadata attached to a finished call.
+    guard: dict | None = None
 
 
 class Tool(ABC):

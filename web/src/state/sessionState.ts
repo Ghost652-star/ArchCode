@@ -1,4 +1,4 @@
-import type { ContextInfo, Item, PermissionState, TodoItem, UsageTotal, WireEvent } from '../types'
+import type { ContextInfo, Item, PermissionState, PlanInfo, TodoItem, UsageTotal, WireEvent } from '../types'
 
 interface FileSpan {
   start: number
@@ -6,11 +6,27 @@ interface FileSpan {
 }
 
 export interface Clip {
+  review?:string; comment?:string; digest?:string
   source:string; path:string; startLine:number; endLine:number; side:string; content:string
 }
 
+export interface HistoryRef {
+  reference_id?: string
+  source_session_id: string
+  offset: number
+  source_title?: string
+  role?: string
+  created_at?: number
+  content: string
+  content_hash: string
+  selection: 'message' | 'selection'
+}
+
 export interface PendingMessage {
+  attachments?:import('../components/Attachments').Attachment[]
+  preflight?:string
   clips?: Clip[]
+  historyRefs?: HistoryRef[]
   references: string[]
   spans: FileSpan[]
   text: string
@@ -21,7 +37,12 @@ export class SessionState {
   // 草稿落盘时仅替换 id，保留对象、组件 key 和全部异步回调的归属。
   readonly key = crypto.randomUUID()
   parentSession = ''
+  attachments:import('../components/Attachments').Attachment[]=[]
+  returned:{text:string;attachments:import('../components/Attachments').Attachment[]}[]=[]
+  uploads:import('../components/Attachments').Upload[]=[]
+  preflight=''
   clips: Clip[] = []
+  historyRefs: HistoryRef[] = []
   items: Item[] = []
   runId: string | null = null
   lastSeq = -1
@@ -68,12 +89,14 @@ export class SessionState {
         (!start || /\s/.test(text[start - 1])) &&
         (end === text.length || /[\s，。！？、；：]/.test(text[end]))
     }) : []
-    return { text, clips:this.clips, clientId: crypto.randomUUID(), spans, references: [...new Set(spans.map(span => span.path))] }
+    return { text, attachments:this.attachments, preflight:this.attachments.some(r=>r.kind==='image')?this.preflight:'', clips:this.clips, historyRefs:this.historyRefs, clientId: crypto.randomUUID(), spans, references: [...new Set(spans.map(span => span.path))] }
   }
 
   editRetry() {
     if (!this.retry) return
+    this.attachments = [...(this.retry.attachments??[]),...this.attachments]
     this.clips = this.retry.clips ?? []
+    this.historyRefs = this.retry.historyRefs ?? []
     const prefix = this.retry.text + (this.draft ? '\n' : '')
     this.spans = [...this.retry.spans, ...this.spans.map(span => ({ ...span, start: span.start + prefix.length }))]
     this.draftText = prefix + this.draft
@@ -87,6 +110,7 @@ export class SessionState {
   usage: UsageTotal | null = null
   todos: TodoItem[] = []
   perm = { mode: 'default', planMode: false }
+  plan: PlanInfo | null = null
   model: { provider: string; model: string; override: boolean } | null = null
   version = 0
   metaVersion = 0
@@ -94,7 +118,10 @@ export class SessionState {
   refreshTimer?: number
   loading = false
 
-  constructor(public id: string, public workspace: string) {}
+  get reviewKey(){return 'ac-review:'+JSON.stringify([this.workspace,this.id])}
+  constructor(public id: string, public workspace: string) {
+    try {this.clips=JSON.parse(localStorage.getItem(this.reviewKey)||'[]')} catch {this.clips=[]}
+  }
 
   rememberPermission(event: WireEvent) {
     const requestId = String(event.request_id)
@@ -108,6 +135,7 @@ export class SessionState {
       question: (event.question as string) ?? null,
       options: (event.options as PermissionState['options']) ?? null,
       multiSelect: Boolean(event.multi_select),
+      plan: (event.plan as PermissionState['plan']) ?? undefined,
     })
   }
 

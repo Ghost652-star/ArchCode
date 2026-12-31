@@ -1,3 +1,4 @@
+import {patchRevision} from '../gitApi'
 import { useRef } from 'react'
 import { CopyButton } from './CodeBlock'
 import styles from './DiffBlock.module.css'
@@ -40,7 +41,7 @@ export function extractDiff(output: string): { summary: string; diff: string | n
   return { summary, diff: null }
 }
 
-export default function DiffBlock({ diff, truncated, path }: { path?: string; diff: string; truncated?: boolean }) {
+export default function DiffBlock({ diff, truncated, path, review }: { review?:string; path?: string; diff: string; truncated?: boolean }) {
   const viewport = useRef<HTMLDivElement>(null)
   const lines = parseDiff(diff)
   const hunks = lines.filter(line => line.type === 'hunk')
@@ -59,7 +60,7 @@ export default function DiffBlock({ diff, truncated, path }: { path?: string; di
         <CopyButton text={diff} label="复制差异" />
       </div>
       <div ref={viewport} className={styles.viewport} tabIndex={0} role="region" aria-label="文件差异">
-        <div data-source={path ? "diff" : undefined} data-path={path} className={styles.sheet}>
+        <div data-patch={review?patchRevision(diff):undefined} data-review={review} data-source={path ? "diff" : undefined} data-path={path} className={styles.sheet}>
           {lines.map((line, i) => (
             <div key={i} className={styles.line} data-type={line.type}>
               <span className={styles.sign} aria-hidden>{line.before}</span>

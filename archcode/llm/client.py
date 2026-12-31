@@ -630,6 +630,13 @@ class OpenAICompatClient(LLMClient):
 
 
 def create_client(config: ProviderConfig) -> LLMClient:
+    from archcode.attachments.vision import identity
+    client = _new_client(config)
+    client.vision_identity = identity(config)
+    return client
+
+
+def _new_client(config: ProviderConfig) -> LLMClient:
     """按协议选适配器。
 
     适配器契约:厂商方言(流式 usage 的交付位置、错误形态、参数命名)一律在

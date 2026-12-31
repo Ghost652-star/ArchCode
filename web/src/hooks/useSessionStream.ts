@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react'
 import { api, subscribeEvents } from '../api'
 import { appendEvent, historyToItems, settleRunning } from '../state/chatReducer'
 import type { SessionState } from '../state/sessionState'
-import type { TodoItem, WireEvent } from '../types'
+import type { PlanInfo, TodoItem, WireEvent } from '../types'
 
 interface Callbacks {
   render: () => void
@@ -31,7 +31,10 @@ export function useSessionStream(callbacks: Callbacks) {
     if (context.status === 'fulfilled') session.context = context.value
     if (usage.status === 'fulfilled') session.usage = usage.value
     if (todos.status === 'fulfilled') session.todos = todos.value.todos
-    if (mode.status === 'fulfilled') session.perm = { mode: mode.value.mode, planMode: mode.value.plan_mode }
+    if (mode.status === 'fulfilled') {
+      session.perm = { mode: mode.value.mode, planMode: mode.value.plan_mode }
+      session.plan = mode.value.plan ?? null
+    }
     if (model.status === 'fulfilled') session.model = model.value
     handlers.current.render()
   }
@@ -47,6 +50,35 @@ export function useSessionStream(callbacks: Callbacks) {
       window.dispatchEvent(new CustomEvent('archcode-steer', { detail: event }))
     }
     switch (event.type) {
+      case 'plan_mode_changed':
+      case 'plan_submitted':
+      case 'plan_decision':
+      case 'plan_progress':
+      case 'plan_paused':
+      case 'plan_completed': {
+        const active = Boolean(event.active)
+        const info = event as unknown as PlanInfo
+        session.plan = info
+        session.perm = {
+          mode: String(event.permission_mode ?? (active ? 'plan' : session.perm.mode)),
+          planMode: active,
+        }
+        if (event.type !== 'plan_mode_changed') session.activityVersion++
+        handlers.current.render()
+        break
+      }
+      case 'vision_failed':
+        if(Array.isArray(event.attachments)){
+          const text=String(event.text??'')
+          if(session.attachments.length||session.uploads.length||session.draft||session.retry){
+            session.returned.push({text,attachments:event.attachments})
+          }else{
+            session.attachments=event.attachments
+            session.setDraft(text)
+          }
+        }
+        handlers.current.notify('附件消息未执行，请检查后重试')
+        break
       case 'instruction_diagnostics':
         if (Array.isArray(event.diagnostics)) {
           handlers.current.notify(event.diagnostics.map(d => d.source_path + ' · ' + d.message).join('\n'))
@@ -62,6 +94,16 @@ export function useSessionStream(callbacks: Callbacks) {
       case 'permission_request':
         session.rememberPermission(event)
         break
+      case 'artifact_added':
+        window.dispatchEvent(new Event('archcode-artifacts'))
+        session.activityVersion++
+        handlers.current.render()
+        break
+      case 'guard_warning':
+        handlers.current.notify(String(event.message ?? '检测到重复操作，已提醒 Agent 调整策略'))
+        session.activityVersion++
+        handlers.current.render()
+        break
       case 'permission_resolved':
         session.permissions.delete(String(event.request_id))
         break
@@ -75,6 +117,11 @@ export function useSessionStream(callbacks: Callbacks) {
         if (Array.isArray(event.todos)) session.todos = event.todos as TodoItem[]
         if (!event.is_error && ['WriteFile', 'EditFile'].includes(String(event.tool_name))) {
           handlers.current.fileChanged(session.workspace)
+        }
+        if (event.is_error && event.status === 'outcome_unknown') {
+          handlers.current.notify('工具执行结果未知，请核对实际状态')
+        } else if (event.is_error && event.status === 'timed_out') {
+          handlers.current.notify('工具执行超时，结果可能不完整')
         }
         break
       case 'file_restored':

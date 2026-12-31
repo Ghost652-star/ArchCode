@@ -1,6 +1,6 @@
 [package]
 name="archcode-desktop"
-version="0.3.6"
+version="0.3.7"
 edition="2021"
 [build-dependencies]
 tauri-build="2"

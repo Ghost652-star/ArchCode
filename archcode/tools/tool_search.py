@@ -51,9 +51,22 @@ class ToolSearchTool(Tool):
         query = params.query
         max_results = params.max_results
 
+        def _available(tool) -> bool:
+            if tool is None:
+                return False
+            if not getattr(tool, "requires_history_auth", False):
+                return True
+            try:
+                from archcode.history_search import is_authorized
+                wd = getattr(tool, "_work_dir", None)
+                return bool(wd is not None and is_authorized(wd))
+            except Exception:
+                return False
+
         if query.startswith("select:"):
             names = [n.strip() for n in query[len("select:"):].split(",") if n.strip()]
-            schemas = self._registry.find_deferred_by_names(names, self._protocol)
+            schemas = [sc for sc in self._registry.find_deferred_by_names(names, self._protocol)
+                       if _available(self._registry.get(sc.get("name", "")))]
             skipped_builtin = [
                 name
                 for name in names
@@ -61,13 +74,13 @@ class ToolSearchTool(Tool):
                 and not getattr(tool, "should_defer", False)
             ]
         else:
-            schemas = self._registry.search_deferred(
-                query, max_results, self._protocol
-            )
+            schemas = [sc for sc in self._registry.search_deferred(query, max_results, self._protocol)
+                       if _available(self._registry.get(sc.get("name", "")))]
             skipped_builtin = self._match_builtin_tools(query)
 
         if not schemas:
-            deferred_names = self._registry.get_deferred_tool_names()
+            deferred_names = [n for n in self._registry.get_deferred_tool_names()
+                              if _available(self._registry.get(n))]
             lines = [f'No matching deferred tools for "{query}".']
             if deferred_names:
                 lines.append(f"Deferred tools available: {', '.join(deferred_names)}")

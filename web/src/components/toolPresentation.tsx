@@ -19,12 +19,13 @@ export const TOOL_VERBS: Record<string, string> = {
   TeamDelete: '解散团队',
   SendMessage: '发送消息',
   AskUserQuestion: '询问用户',
+  SessionSearch: '检索历史会话',
 }
 
 export type ToolCategory = 'read' | 'write' | 'command' | 'agent' | 'external' | 'other'
 
 const CATEGORY: Record<string, ToolCategory> = {
-  ReadFile: 'read', Grep: 'read', Glob: 'read', TaskGet: 'read', TaskList: 'read',
+  ReadFile: 'read', Grep: 'read', Glob: 'read', TaskGet: 'read', TaskList: 'read', SessionSearch: 'read',
   WriteFile: 'write', EditFile: 'write', TodoWrite: 'write',
   Bash: 'command', TaskStop: 'command',
   Agent: 'agent', TeamCreate: 'agent', TeamDelete: 'agent', SendMessage: 'agent',
@@ -82,6 +83,11 @@ export function toolSummary(
     }
     case 'Agent':
       return s(a.name) || s(a.description) || 'subagent'
+    case 'SessionSearch': {
+      if (typeof a.ref === 'string' && a.ref) return '读取历史引用'
+      const match = /找到 (\d+) 条/.exec(output || '')
+      return (s(a.query) || '历史会话') + (match ? ' · ' + match[1] + ' 条结果' : '')
+    }
     case 'TodoWrite': {
       const todos = Array.isArray(a.todos) ? a.todos as Array<{ status?: string; content?: string }> : []
       if (todos.length) {

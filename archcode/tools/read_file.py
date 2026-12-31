@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from archcode.tools.file_io import FileTool
 from archcode.tools.file_state import Seen
 
-from archcode.tools.base import ToolResult
+from archcode.tools.base import ToolResult, runtime_check
 
 
 class ReadFile(FileTool):
@@ -19,7 +19,7 @@ class ReadFile(FileTool):
     is_concurrency_safe = True
 
     class Params(BaseModel):
-        file_path: str = Field(description="Absolute or relative file path, or an exact memory:// catalog link")
+        file_path: str = Field(description="Absolute or relative file path, or an exact memory:// or attachment:// link")
         offset: int = Field(default=0, ge=0, description="Line offset to start reading from (0-based)")
         limit: int = Field(default=2000, ge=1, description="Maximum number of lines to read")
 
@@ -42,6 +42,8 @@ class ReadFile(FileTool):
             raise ValueError("Output budget too small for ReadFile pagination")
         rows = []
         while index < len(lines) and len(rows) < params.limit:
+            if len(rows) % 256 == 0:
+                runtime_check(self)
             line = lines[index][column:]
             label = f"{index + 1}\t"
             available = budget - len(label) - 1
@@ -66,7 +68,7 @@ class ReadFile(FileTool):
         if column or params.column:
             status += " (partial line)"
         output = "\n".join([*rows, status])
-        if params.file_path.startswith("memory://"):
+        if params.file_path.startswith(("memory://","attachment://")):
             return ToolResult(output)
         if getattr(self, "pending_id", None):
             self.state.pending[self.pending_id] = (output, path, doc.version, start, end)

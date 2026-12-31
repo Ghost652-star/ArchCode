@@ -1,7 +1,8 @@
+import { AttachmentSession } from './components/Attachments'
 import { WallpaperLayer } from './components/WallpaperLayer'
 import {desktop,DesktopBar} from './Desktop'
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { api } from './api'
+import { api, jsonFetch } from './api'
 import { useSessions } from './hooks/useSessions'
 import { useResizablePanels } from './hooks/useResizablePanels'
 import Sidebar from './components/Sidebar'
@@ -12,6 +13,7 @@ import FilePanel from './components/FilePanel'
 import { useActivity } from './hooks/useActivity'
 import TodoPanel from './components/TodoPanel'
 import { ChatItems } from './components/ChatItems'
+import PlanPanel from './components/PlanPanel'
 import styles from './App.module.css'
 
 const PermissionDialog = lazy(() => import('./components/PermissionDialog'))
@@ -38,14 +40,29 @@ export default function App() {
     return () => clearTimeout(timer)
   }, [toast])
   const chat = useSessions(notify)
-  const { session, workspaces, sessionsByWs, runningIds, statusById, addWorkspace } = chat
+  const { session, workspaces, sessionsByWs, runningIds, occupiedIds, statusById, addWorkspace } = chat
   const activeWorkspace = session?.workspace ?? ''
   const openWs = activeWorkspace
   const openId = session?.id ?? null
+  // M7 AC-45: 会话异常恢复提示（打开会话时检查最近轮次与未结束任务）
+  const [recovery, setRecovery] = useState<{ needs_attention: boolean; items: Array<{ kind: string; status: string; text: string }> } | null>(null)
+  const [recoveryDismissed, setRecoveryDismissed] = useState('')
+  useEffect(() => {
+    if (!openId) { setRecovery(null); return }
+    const controller = new AbortController()
+    setRecovery(null)
+    jsonFetch<{ needs_attention: boolean; items: Array<{ kind: string; status: string; text: string }> }>(
+      `/api/sessions/${encodeURIComponent(openId)}/recovery`, { signal: controller.signal })
+      .then(r => setRecovery(r))
+      .catch(() => {})
+    return () => controller.abort()
+  }, [openId])
   const running = Boolean(session?.runId)
   const items = session?.items ?? []
   const { current: modelName, providers } = chat.model
   const permission = session?.permissions.values().next().value
+  const planPermission = permission?.toolName === 'SubmitPlan' ? permission : undefined
+  const modalPermission = permission && permission.toolName !== 'SubmitPlan' ? permission : undefined
   const {
     overview, overviewVisible, docked, overlay, openOverview, pinOverview, closeOverview,
     sidebarCollapsed, sidebarW, filesW, showFiles, dragging, animating, toggleSidebarCollapsed,
@@ -181,7 +198,7 @@ export default function App() {
     : ''
 
   return (<>
-    {desktop&&<DesktopBar busy={!!runningIds.length} permission={!!permission} failed={!!statusById[openId||'']?.failed} action={id=>{
+    {desktop&&<DesktopBar busy={!!runningIds.length || !!occupiedIds.length} permission={!!permission} failed={!!statusById[openId||'']?.failed} action={id=>{
       if(id==='new')newSession()
       if(id==='settings')openSettings()
       if(id==='updates')openSettingsPage('updates')
@@ -200,6 +217,7 @@ export default function App() {
         <Sidebar
           sessionsByWs={sessionsByWs}
           runningIds={runningIds}
+          occupiedIds={occupiedIds}
           statusById={statusById}
           onError={notify}
           openWorkspace={openWs}
@@ -218,6 +236,19 @@ export default function App() {
         />
       </div>
       <div className={styles.mainColumn} data-empty={isEmpty || undefined}>
+        {recovery?.needs_attention && recoveryDismissed !== (openId ?? '') && (
+          <div className="recoveryBanner" role="status" aria-label="任务恢复提示">
+            <div>
+              <strong>上次执行未正常结束</strong>
+              <ul>{recovery.items.map((it, i) => <li key={i}>{it.text}</li>)}</ul>
+              <small>不会自动重放历史命令或调用模型；确认现状后可继续对话。</small>
+            </div>
+            <div className="recoveryActions">
+              <button onClick={() => { showOverview('summary'); setRecoveryDismissed(openId ?? '') }}>查看执行记录</button>
+              <button onClick={() => setRecoveryDismissed(openId ?? '')}>知道了</button>
+            </div>
+          </div>
+        )}
         <div className={styles.mainHeader}>
           {mobile && <button className={styles.iconBtn} aria-label="工作区" onClick={toggleSidebarCollapsed}><PanelLeft size={18} /></button>}
           <Folder size={16} aria-hidden />
@@ -251,7 +282,8 @@ export default function App() {
         <div className={styles.scroll} ref={scrollRef} onScroll={onScroll} id="chat-scroll">
           {session && !isEmpty && (
             <div className="contentColumn">
-              <ChatItems running={running} key={session.key} items={items} runStart={session.runStart} workspace={openWs} onOpenFile={openFile} />
+              <AttachmentSession.Provider value={session.id}><ChatItems running={running} key={session.key} items={items} runStart={session.runStart} workspace={openWs} onOpenFile={openFile}
+                sessionId={openId ?? session.id} onOpenSession={id => { if (openWs) void chat.open(openWs, id) }} /></AttachmentSession.Provider>
             </div>
           )}
         </div>
@@ -267,6 +299,32 @@ export default function App() {
               <h1>{openWs ? '想在这个项目里做什么？' : '打开项目，开始编程'}</h1>
               <p>{openWs ? `当前工作区 · ${activeBaseName}` : '选择一个工作区，浏览文件或开始对话。'}</p>
             </div>}
+            <PlanPanel
+              sessionId={openId ?? session?.id ?? ''}
+              plan={session?.plan ?? null}
+              active={session?.perm.planMode ?? false}
+              permission={planPermission}
+              todos={session?.todos ?? []}
+              onUpdated={plan => {
+                if (!session) return
+                session.plan = plan
+                session.perm = { mode: plan.permission_mode ?? session.perm.mode, planMode: Boolean(plan.active) }
+                chat.update()
+              }}
+              onStarted={() => { if (session) void chat.restore(session) }}
+              onPause={() => {
+                if (session?.runId) api.abort(session.id, session.runId).catch(e => notify(String(e)))
+              }}
+              onExit={() => {
+                if (!session || !openId) return
+                api.exitPlan(openId).then(r => {
+                  session.perm = { mode: r.mode || 'default', planMode: false }
+                  session.plan = r.plan ?? null
+                  if (r.message) notify(r.message)
+                  chat.update()
+                }).catch(e => notify(String(e)))
+              }}
+            />
             <TodoPanel onPlan={() => showOverview('plan')} todos={session?.todos ?? []} />
             {session?.retry && <div className={styles.retry}>
               <span>发送失败 · {session.retry.text}</span>
@@ -283,8 +341,17 @@ export default function App() {
               } catch (e) { notify(String(e)) }
             }}><FolderOpen size={17} />打开工作区</button> : <Composer
               running={running}
+              mediaSession={session??undefined} mediaUpdate={chat.update}
               clips={session?.clips ?? []}
-              changeClips={clips=>{if(session){session.clips=clips;chat.update()}}}
+              changeClips={clips=>{if(session){session.clips=clips
+                try {
+                  const notes=clips.filter(c=>c.comment!==undefined)
+                  if(notes.length)localStorage.setItem(session.reviewKey,JSON.stringify(notes))
+                  else localStorage.removeItem(session.reviewKey)
+                }catch{notify('批注仅保存在当前窗口')}
+                chat.update()}}}
+              historyRefs={session?.historyRefs ?? []}
+              changeHistoryRefs={refs=>{if(session){session.historyRefs=refs;chat.update()}}}
               key={session?.key}
               disabled={!session || session.loading}
               draft={session?.draft ?? ''}
@@ -311,10 +378,26 @@ export default function App() {
                 if (session?.runId) api.abort(session.id, session.runId).catch(e => notify(String(e)))
               }}
               onNewSession={newSession}
+              onExitPlan={async () => {
+                if (!session || !openId) return
+                try {
+                  const r = await api.exitPlan(openId)
+                  session.perm = { mode: r.mode || 'default', planMode: false }
+                  session.plan = r.plan ?? null
+                  if (r.message) notify(r.message)
+                  chat.update()
+                } catch (e) {
+                  notify(String(e))
+                }
+              }}
               onModeChange={async (mode) => {
                 if (!session) return
                 try {
-                  await api.setPermissionMode(session.id, mode)
+                  const r = await api.setPermissionMode(session.id, mode)
+                  if (typeof r.plan_mode === 'boolean') {
+                    session.perm = { mode: r.mode || mode, planMode: r.plan_mode }
+                    chat.update()
+                  }
                   await chat.metadata(session)
                 } catch (e) {
                   notify(String(e))
@@ -348,10 +431,10 @@ export default function App() {
             data-docked={docked || undefined} data-drawer={overlay || undefined}>
             <Suspense fallback={<div className={styles.loading}>正在读取会话…</div>}>
               <SessionOverview key={session.key + '-' + overviewKey} initialPage={overview ?? 'summary'}
-                onBranch={(id,text)=>{closeDrawers();void chat.open(openWs,id,false,text)}}
+                onBranch={(id,text,files)=>{closeDrawers();void chat.open(openWs,id,false,text,files)}}
                 parentSession={session.parentSession}
                 onParent={()=>{if(session.parentSession){closeDrawers();void chat.open(openWs,session.parentSession)}}}
-                sessionId={session.id} workspace={openWs} items={items} todos={session.todos}
+                sessionId={session.id} workspace={openWs} items={items} todos={session.todos} plan={session.plan}
                 refreshVersion={chat.files[openWs]} context={session.context} usage={session.usage}
                 activity={activity} pinned={docked} canPin={!overlay} onPin={pinOverview} onClose={dismissOverview}
                 onBrowseFiles={toggleFiles} onFile={openFile}
@@ -377,14 +460,26 @@ export default function App() {
           onEnd={onDragEnd}
         />
       )}
-      {permission && <Suspense fallback={<div className={styles.toast} role="status">正在加载权限请求…</div>}><PermissionDialog key={permission.requestId} permission={permission} notification={toast} submitting={session.submitting}
-        onAnswer={body => chat.answer(session, permission.requestId, body)} /></Suspense>}
+      {modalPermission && <Suspense fallback={<div className={styles.toast} role="status">正在加载权限请求…</div>}><PermissionDialog key={modalPermission.requestId} permission={modalPermission} notification={toast} submitting={session.submitting}
+        onAnswer={body => chat.answer(session, modalPermission.requestId, body)} /></Suspense>}
       {palette !== null && !permission && (
         <Suspense fallback={<div className={styles.toast} role="status">正在加载命令面板…</div>}>
           <CommandPalette onOverview={showOverview} initialQuery={palette} onClose={() => setPalette(null)}
             workspace={openWs} workspaces={workspaces} sessions={sessionsByWs}
             onSession={openWorkspaceSession} onFile={openFile} onGit={openGit}
-            onNew={newSession} onSidebar={toggleSidebarCollapsed} onSettings={openSettingsPage} />
+            onNew={newSession} onSidebar={toggleSidebarCollapsed} onSettings={openSettingsPage}
+            onQuoteHistory={ref => {
+              if (!session) { notify('请先打开一个会话，再引用历史消息'); return }
+              const existing = session.historyRefs ?? []
+              if (existing.length >= 10) { notify('单条消息最多引用 10 段历史消息'); return }
+              const total = existing.reduce((n, r) => n + r.content.length, 0)
+                + (session.clips ?? []).reduce((n, c) => n + c.content.length, 0)
+                + ref.content.length
+              if (total > 32000) { notify('引用总长度超过 32000 字符，请缩小选区'); return }
+              session.historyRefs = [...existing, { ...ref, reference_id: crypto.randomUUID() }]
+              chat.update()
+              notify('已引用到输入框')
+            }} />
         </Suspense>
       )}
       {setup && <dialog open style={{position:'fixed',top:'26%',zIndex:1000,borderRadius:16,padding:30,maxWidth:440,boxShadow:'0 12px 80px #0004',border:'1px solid #8884'}}>

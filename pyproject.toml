@@ -1,6 +1,6 @@
 [project]
 name = "archcode"
-version = "0.3.6"
+version = "0.3.7"
 description = "A terminal AI coding assistant"
 requires-python = ">=3.11"
 dependencies = [
@@ -16,6 +16,7 @@ dependencies = [
     "uvicorn>=0.30.0",
     "ruamel.yaml>=0.18.0",
     "filelock>=3.18",
+    "pillow>=11",
 ]
 
 [project.scripts]

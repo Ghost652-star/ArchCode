@@ -1,4 +1,4 @@
-import {useEffect,useMemo,useRef,useState,type ReactNode} from 'react'
+import {useEffect,useMemo,useRef,useState,type ReactNode, lazy } from 'react'
 import {isActive,type Task} from './overviewData'
 import './turn.css'
 
@@ -241,7 +241,9 @@ function Graph({tasks,zoom,select}:{tasks:Task[];zoom:number;select:(t:Task)=>vo
   </div>
 }
 
-export default function Studio({tasks,select,children}:{tasks:Task[];select:(t:Task)=>void;children:ReactNode}){
+const WorktreeResults = lazy(() => import('./WorktreeResults'))
+
+export default function Studio({tasks,select,children,workspace}:{tasks:Task[];select:(t:Task)=>void;children:ReactNode;workspace?:string}){
   const [mode,change]=useState(0)
   const [page,setPage]=useState(0)
   const [zoom,setZoom]=useState(1)
@@ -254,9 +256,11 @@ export default function Studio({tasks,select,children}:{tasks:Task[];select:(t:T
   return <>
     <div className="turnReport studio">
       <div className="studioTabs" role="tablist" aria-label="任务视图">
-        {['任务列表','关系图','虚拟工位'].map((name,i)=>
+        {['任务列表','关系图','虚拟工位','工作成果'].map((name,i)=>
           <button key={name} role="tab" aria-selected={mode===i} data-active={mode===i||undefined} onClick={()=>change(i)}>{name}</button>)}
       </div>
+      {mode===3&&workspace&&<WorktreeResults key={workspace} workspace={workspace}/>}
+      {mode===3&&!workspace&&<p className="opHint">先打开一个工作区。</p>}
       {mode===1&&<div className="studioToolbar">
         <small>主 Agent · {activeCount} 个活跃任务{failedCount?` · ${failedCount} 个失败`:''}</small>
         <label>缩放 <input type="range" aria-label="关系图缩放" min=".7" max="1.4" step=".05" value={zoom} onChange={e=>setZoom(+e.target.value)}/></label>

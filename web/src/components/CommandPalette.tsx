@@ -4,7 +4,28 @@ import { api, jsonFetch } from '../api'
 import type { SessionInfo } from '../types'
 import styles from './CommandPalette.module.css'
 
-async function showOriginal(hit: Match, query: string) {
+export interface HistoryQuote {
+  source_session_id: string
+  offset: number
+  source_title: string
+  content: string
+  content_hash: string
+  selection: 'message' | 'selection'
+}
+
+async function sha256Hex(text: string) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text))
+  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('')
+}
+
+async function quoteContent(hit: Match, content: string, selection: 'message' | 'selection'): Promise<HistoryQuote> {
+  return {
+    source_session_id: hit.id, offset: hit.offset ?? 0, source_title: hit.title || '',
+    content, content_hash: await sha256Hex(content), selection,
+  }
+}
+
+async function showOriginal(hit: Match, query: string, onQuote?: (q: HistoryQuote) => void) {
   const dialog = document.createElement('dialog')
   dialog.style.cssText = 'width:min(700px,90vw);max-height:80vh;border:0;border-radius:16px;background:var(--ac-bg-panel);color:inherit;padding:24px'
   const heading = document.createElement('strong')
@@ -28,8 +49,27 @@ async function showOriginal(hit: Match, query: string) {
     marks[index].style.outline='2px solid currentColor'
     marks[index].scrollIntoView({block:'center'})
   }
+  let fullText = ''
   button('上一处',()=>jump(-1))
   button('下一处',()=>jump(1))
+  if (onQuote) {
+    const addQuoteButton = (label: string, handler: () => void) => {
+      const el = document.createElement('button')
+      el.textContent = label
+      el.style.marginLeft = '12px'
+      el.onclick = handler
+      dialog.append(el)
+    }
+    addQuoteButton('引用整条', () => {
+      if (!fullText) return
+      void quoteContent(hit, fullText, 'message').then(q => { onQuote(q); dialog.close() })
+    })
+    addQuoteButton('引用选中', () => {
+      const picked = (window.getSelection()?.toString() ?? '').trim()
+      if (!picked || !fullText.includes(picked)) { window.alert('请先在消息正文中选中要引用的文字'); return }
+      void quoteContent(hit, picked, 'selection').then(q => { onQuote(q); dialog.close() })
+    })
+  }
   button('关闭',()=>dialog.close())
   dialog.append(body)
   document.body.append(dialog)
@@ -38,6 +78,7 @@ async function showOriginal(hit: Match, query: string) {
   try {
     const params=new URLSearchParams({workspace:hit.workspace,sid:hit.id,offset:String(hit.offset)})
     const {text}=await jsonFetch<{text:string}>('/api/sessions/search/message?'+params)
+    fullText=text
     const lower=text.toLowerCase()
     let pos=0, i=0
     while(query && (i=lower.indexOf(query,pos))>=0 && marks.length<2000){
@@ -65,6 +106,7 @@ interface Props {
   onSidebar: () => void
   onSettings: (id: string) => void
   onClose: () => void
+  onQuoteHistory?: (q: HistoryQuote) => void
 }
 
 type Result = {
@@ -166,9 +208,25 @@ export default function CommandPalette(props: Props) {
         rows.push({ group: '会话', label: hit.excerpt || item.title || '未命名会话',
           icon: MessageSquare, hint: [basename(ws),hit.ts && new Date(hit.ts).toLocaleDateString()].filter(Boolean).join(' · '), run: () => {
             props.onSession(ws, item.id)
-            if (hit.offset != null) void showOriginal(hit, text)
+            if (hit.offset != null) void showOriginal(hit, text, ws === workspace ? props.onQuoteHistory : undefined)
           } })
       }
+    }
+  }
+  if (!commandsOnly && !filesOnly && props.onQuoteHistory && workspace && text) {
+    const quoteHits = hits.filter(h => h.workspace === workspace && h.offset != null).slice(0, 5)
+    for (const hit of quoteHits) {
+      rows.push({ group: '引用历史消息', icon: MessageSquare, label: '引用：' + (hit.excerpt || hit.title || '历史消息'),
+        hint: basename(hit.title || workspace) + ' · 添加到当前输入框', run: () => {
+          void (async () => {
+            try {
+              const params = new URLSearchParams({ workspace, sid: hit.id, offset: String(hit.offset) })
+              const { text: full } = await jsonFetch<{ text: string }>('/api/sessions/search/message?' + params)
+              props.onQuoteHistory?.(await quoteContent(hit, full, 'message'))
+            } catch { /* 忽略失效来源 */ }
+            props.onClose()
+          })()
+        } })
     }
   }
   for (const path of files) rows.push({ group: '文件', icon: FileText, label: basename(path),

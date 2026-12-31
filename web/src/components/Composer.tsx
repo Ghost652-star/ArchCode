@@ -1,7 +1,8 @@
+import { useUploads } from './Attachments'
 import { Plus, ShieldCheck, ChevronDown, ArrowUp, ListPlus, ChartNoAxesColumn } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { TurnControls } from './TurnControls'
-import type { Clip } from '../state/sessionState'
+import type { Clip, HistoryRef } from '../state/sessionState'
 import { api } from '../api'
 import { fmtInt, fmtPercent, fmtTokens } from '../format'
 import type { ContextInfo, UsageTotal } from '../types'
@@ -18,8 +19,12 @@ interface Props {
   planMode: boolean
   modelName: string
   providers: Array<{ name: string; model: string; protocol: string }>
+  mediaSession?:import('../state/sessionState').SessionState
+  mediaUpdate:()=>void
   clips: Clip[]
   changeClips: (clips:Clip[])=>void
+  historyRefs: HistoryRef[]
+  changeHistoryRefs: (refs:HistoryRef[])=>void
   sessionId: string
   /** 当前会话生效模型(服务端口径:override 或全局默认)。 */
   sessionModel: { provider: string; model: string; override: boolean } | null
@@ -34,6 +39,7 @@ interface Props {
   onAbort: () => void
   onNewSession: () => void
   onModeChange: (mode: string) => void
+  onExitPlan?: () => void
   onOpenSettings: () => void
 }
 
@@ -57,7 +63,7 @@ export default function Composer({
   planMode,
   modelName,
   providers,
-  clips, changeClips, sessionId,
+  mediaSession,mediaUpdate,clips, changeClips, historyRefs, changeHistoryRefs, sessionId,
   sessionModel,
   onSessionModelChange,
   onSend,
@@ -68,6 +74,7 @@ export default function Composer({
   onAbort,
   onNewSession,
   onModeChange,
+  onExitPlan,
   onOpenSettings,
   onContext,
 }: Props) {
@@ -81,6 +88,7 @@ export default function Composer({
   const [menuQuery, setMenuQuery] = useState('') // slash 触发时 = "/" 后的过滤词
   const [atQuery, setAtQuery] = useState('') // @ 后的文件名过滤词
   const [atItems, setAtItems] = useState<string[]>([])
+  const media=useUploads(mediaSession,mediaUpdate,onError,JSON.stringify([modelName,sessionModel,reloadVersion]),onOpenSettings)
   const currentModel = sessionModel?.model ?? modelName
   const [switchingModel, setSwitchingModel] = useState(false)
   const [skills, setSkills] = useState<Array<{ name: string; description: string }>>([])
@@ -222,7 +230,7 @@ export default function Composer({
   const submit = () => {
     // running 时允许提交=入队(当前任务完成后 FIFO 执行,服务端裁决);
     // 有草稿时可按 Enter 或点击加入队列。
-    if (disabled || !draft.trim() || !onSend(draft)) return
+    if (disabled || media.blocked || (!draft.trim()&&!media.has) || !onSend(draft)) return
     setDraft('')
     setPopup(null)
     setMenuQuery('')
@@ -258,9 +266,13 @@ export default function Composer({
     <div className={styles.root} ref={rootRef} onKeyDown={e => {
       if (e.key === 'Escape' && !e.nativeEvent.isComposing) setPopup(null)
     }}>
-      <TurnControls clips={clips} change={changeClips} id={sessionId} draft={draft} setDraft={setDraft} running={running} error={onError} />
+      {media.view}
+      <TurnControls clips={clips} change={changeClips} historyRefs={historyRefs} changeHistoryRefs={changeHistoryRefs} id={sessionId} draft={draft} setDraft={setDraft} running={running&&!media.has} error={onError} />
       <div className={styles.editor}>
-        <textarea
+        <textarea onPaste={e=>{
+          const files=Array.from(e.clipboardData.files)
+          if(files.length){if(!e.clipboardData.getData('text/plain'))e.preventDefault();media.add(files)}
+        }}
           ref={editorRef}
           rows={1}
           value={draft}
@@ -275,6 +287,8 @@ export default function Composer({
       {/* slash / + 触发的指令列表:全宽,贴卡底弹出 */}
       {menuOpen && (
         <div className={styles.menu} role="listbox">
+          <button className={styles.modelItem} onClick={()=>{media.choose(false);setPopup(null)}}>{media.menu}</button>
+          <button className={styles.modelItem} onClick={()=>{media.choose(true);setPopup(null)}}>{media.image}</button>
           <div className={styles.menuSection}>指令</div>
           {menuItems.filter((m) => m.kind === 'command').map((m) => (
             <button key={m.name} role="option" aria-selected={menuItems[selected] === m} className={styles.menuItem} onClick={() => pickEntry(m)}>
@@ -318,7 +332,7 @@ export default function Composer({
         <div className={styles.tools}>
           <button
             className={styles.toolBtn}
-            aria-label="指令与技能"
+            aria-label="附件、指令与技能"
             aria-expanded={menuOpen}
             onClick={() => {
               setSelected(0)
@@ -331,9 +345,12 @@ export default function Composer({
             <Plus size={18} />
           </button>
           {planMode && (
-            <span className={styles.planChip} title="Plan 模式开启中：只读探索并产出计划，输入 /plan 退出">
-              计划
-            </span>
+            <button type="button" className={styles.planChip}
+              title="Plan 模式开启中：严格只读，计划经批准后才会修改。点击退出（保留计划文件）"
+              aria-label="退出计划模式"
+              onClick={() => onExitPlan?.()}>
+              计划 · 退出
+            </button>
           )}
           <div className={styles.menuAnchor}>
             <button
@@ -466,7 +483,7 @@ export default function Composer({
               </div>
             )}
           </div>
-          {running && draft.trim() && <button className={styles.toolBtn}
+          {running && !media.blocked && (draft.trim()||media.has) && <button className={styles.toolBtn}
             aria-label="加入队列" title="加入队列" onClick={submit} disabled={disabled}>
             <ListPlus size={17} />
           </button>}
@@ -484,7 +501,7 @@ export default function Composer({
             <button
               className={styles.primaryBtn}
               aria-label="发送"
-              disabled={disabled || running || !draft.trim()}
+              disabled={disabled || running || media.blocked || (!draft.trim()&&!media.has)}
               onClick={submit}
             >
               <ArrowUp size={19} />

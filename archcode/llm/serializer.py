@@ -4,6 +4,7 @@ import json
 from typing import Any
 
 from archcode.conversation.models import Message
+from archcode.attachments.vision import render
 from archcode.tools.base import Tool
 
 
@@ -51,13 +52,14 @@ def build_anthropic_messages(messages: list[Message]) -> list[dict[str, Any]]:
             )
         elif (
             message.role == "user"
+            and not message.attachments
             and result
             and result[-1]["role"] == "user"
             and isinstance(result[-1]["content"], str)
         ):
             result[-1]["content"] = result[-1]["content"] + "\n" + message.content
         else:
-            result.append({"role": message.role, "content": message.content})
+            result.append({"role": message.role, "content": render(message, "anthropic")})
     return result
 
 
@@ -86,7 +88,7 @@ def build_openai_input(messages: list[Message]) -> list[dict[str, Any]]:
                     }
                 )
         else:
-            result.append({"role": message.role, "content": message.content})
+            result.append({"role": message.role, "content": render(message, "openai")})
     return result
 
 
@@ -121,7 +123,7 @@ def build_chat_completion_messages(messages: list[Message]) -> list[dict[str, An
                     }
                 )
         else:
-            result.append({"role": message.role, "content": message.content})
+            result.append({"role": message.role, "content": render(message, "openai-compat")})
     return result
 
 

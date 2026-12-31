@@ -100,6 +100,8 @@ class ToolResultEvent:
     output: str
     is_error: bool
     elapsed: float
+    guard: dict | None = None
+    status: str = ""
 
 
 @dataclass
@@ -123,6 +125,7 @@ class PermissionRequest:
     multi_select: bool = False
     target: str | None = None
     command: str | None = None
+    plan: dict | None = None
 
 
 @dataclass
@@ -438,6 +441,24 @@ class Agent:
         self._system_prompt = system_prompt
         self._plan_mode = False
         self._plan_path: Path | None = None
+        # M6 AC-23: plan flow state is tracked separately from the ordinary
+        # permission preference; the previous mode is restored on exit.
+        self._plan_previous_mode: PermissionMode | None = None
+        self._plan_id: str | None = None
+        self._plan_state: str = "inactive"
+        self._plan_session_id: str = ""
+        self._plan_store_obj = None
+        self._plan_listener = None
+        self._plan_defer = False
+        # M6 AC-25: advisory repetition guard, one per Agent instance.
+        from archcode.guard import RepetitionGuard
+        self._guard = RepetitionGuard()
+        self._guard_user_count = 0
+        # M6 AC-27: managed background commands (set by runtime; None in bare tests).
+        self._command_tasks = None
+        self._allow_background_commands = True
+        # M6 AC-30: only the interactive main agent may search authorized history.
+        self._interactive_agent = True
         self._file_state = FileState()
         self._tool_registry = tool_registry
         self._permission_checker = permission_checker
@@ -510,29 +531,289 @@ class Agent:
         if not hasattr(self, "_abort_event"):
             self._abort_event: asyncio.Event = asyncio.Event()
 
-    def set_plan_mode(self, on: bool) -> None:
-        """切换 plan mode。
+    def _get_plan_store(self):
+        if self._work_dir is None:
+            return None
+        if self._plan_store_obj is None:
+            from archcode.plans import PlanStore
+            self._plan_store_obj = PlanStore(self._work_dir)
+        return self._plan_store_obj
 
-        plan reminder 不入 system 字段,而是通过每轮
-        ``conversation.add_system_reminder()`` 注入到 messages 数组,
-        开启时顺便生成 plan 文件路径。
-        同步更新 permission_checker 的状态。
+    def plan_info(self) -> dict:
+        """Current plan flow snapshot (persisted to session meta / sent to UI)."""
+        record = None
+        if self._plan_id:
+            store = self._get_plan_store()
+            if store is not None:
+                rec = store.load(self._plan_id)
+                if rec is not None:
+                    record = rec.to_dict()
+        return {
+            "active": bool(self._plan_mode),
+            "state": self._plan_state,
+            "plan_id": self._plan_id or "",
+            "plan_path": str(self._plan_path) if self._plan_path else "",
+            "previous_permission_mode": (
+                self._plan_previous_mode.value if self._plan_previous_mode else ""
+            ),
+            "permission_mode": (
+                self._permission_checker.mode.value if self._permission_checker else ""
+            ),
+            "record": record,
+        }
+
+    def _notify_plan(self, kind: str | None = None) -> None:
+        listener = getattr(self, "_plan_listener", None)
+        if listener is None:
+            return
+        payload = self.plan_info()
+        if kind:
+            payload["_event"] = kind
+        try:
+            listener(payload)
+        except Exception:  # pragma: no cover - listener failures never block agent state
+            log.warning("plan listener failed", exc_info=True)
+
+    def enter_plan(
+        self,
+        *,
+        session_id: str | None = None,
+        title: str = "",
+        plan_id: str | None = None,
+        state: str = "drafting",
+    ):
+        """Enter the strict read-only plan flow.
+
+        Saves the ordinary permission preference that was effective before
+        entering and restores it later from :meth:`exit_plan`.
         """
-        self._plan_mode = on
-        if on:
-            self._plan_path = self._get_plan_path()
-            if self._permission_checker is not None:
-                self._permission_checker.mode = PermissionMode.PLAN
-                self._permission_checker.plan_file_path = (
-                    str(self._plan_path) if self._plan_path else ""
+        from archcode.plans import DRAFTING, PlanRecord, RESTORE_ACTIVE_STATES
+        checker = self._permission_checker
+        if session_id is not None:
+            self._plan_session_id = session_id
+        store = self._get_plan_store()
+        rec = None
+        if self._plan_mode and self._plan_id and plan_id is None:
+            rec = store.load(self._plan_id) if store is not None else None
+            if rec is not None:
+                return rec
+        # Only capture the preference while not already in plan mode.
+        if checker is not None and checker.mode != PermissionMode.PLAN:
+            self._plan_previous_mode = checker.mode
+        if self._plan_previous_mode is None:
+            self._plan_previous_mode = PermissionMode.DEFAULT
+        if store is not None:
+            if plan_id:
+                rec = store.load(plan_id)
+            if rec is None:
+                rec = store.create(
+                    self._plan_session_id,
+                    self._plan_previous_mode.value,
+                    title,
+                    plan_id=plan_id,
                 )
+            plan_path = store.body_path(rec.plan_id)
         else:
-            if self._permission_checker is not None:
-                self._permission_checker.mode = PermissionMode.DEFAULT
-                self._permission_checker.plan_file_path = ""
-        sandbox = getattr(self._permission_checker, "sandbox", None)
+            plan_path = self._get_plan_path()
+            stamp = int(time.time() * 1000)
+            rec = PlanRecord(
+                plan_id=plan_path.stem,
+                session_id=self._plan_session_id,
+                title=title or "实施计划",
+                previous_permission_mode=self._plan_previous_mode.value,
+                created_at=stamp,
+                updated_at=stamp,
+            )
+            if not plan_path.exists():
+                plan_path.write_text(f"# {rec.title}\n", encoding="utf-8")
+        self._plan_id = rec.plan_id
+        self._plan_path = plan_path
+        self._plan_mode = True
+        target_state = state if state in RESTORE_ACTIVE_STATES else DRAFTING
+        rec.status = target_state
+        if rec.previous_permission_mode and rec.previous_permission_mode != "plan":
+            try:
+                self._plan_previous_mode = PermissionMode(rec.previous_permission_mode)
+            except ValueError:
+                pass
+        if store is not None:
+            store.save(rec)
+        self._plan_state = target_state
+        if checker is not None:
+            checker.mode = PermissionMode.PLAN
+            checker.plan_file_path = str(plan_path)
+        sandbox = getattr(checker, "sandbox", None)
         if sandbox is not None:
-            sandbox.plan_target = self._plan_path.resolve() if on else None
+            sandbox.plan_target = plan_path.resolve()
+        self._notify_plan()
+        return rec
+
+    def exit_plan(self, *, status: str = "cancelled") -> None:
+        """Leave the plan flow and restore the previous ordinary permission."""
+        from archcode.plans import CANCELLED
+        checker = self._permission_checker
+        restore = self._plan_previous_mode or PermissionMode.DEFAULT
+        if restore == PermissionMode.PLAN:
+            restore = PermissionMode.DEFAULT
+        if checker is not None:
+            checker.mode = restore
+            checker.plan_file_path = ""
+        sandbox = getattr(checker, "sandbox", None)
+        if sandbox is not None:
+            sandbox.plan_target = None
+        was_active = self._plan_mode
+        self._plan_mode = False
+        if self._plan_id and status:
+            final = status if status else CANCELLED
+            self._plan_state = final
+            store = self._get_plan_store()
+            if store is not None:
+                rec = store.load(self._plan_id)
+                if rec is not None and rec.status in ("drafting", "review"):
+                    rec.status = final
+                    store.save(rec)
+        else:
+            self._plan_state = "inactive"
+        self._plan_previous_mode = None
+        if was_active:
+            self._notify_plan()
+
+    def set_plan_mode(self, on: bool) -> None:
+        """Compatibility wrapper: enter or leave the read-only plan flow."""
+        if on:
+            self.enter_plan()
+        else:
+            self.exit_plan(status="cancelled")
+
+    @property
+    def guard_enabled(self) -> bool:
+        return bool(self._guard.enabled)
+
+    @guard_enabled.setter
+    def guard_enabled(self, value: bool) -> None:
+        self._guard.enabled = bool(value)
+
+    def reset_guard(self) -> None:
+        """Reset repetition detection (new user turn / new constraints)."""
+        self._guard.reset()
+
+    def _history_search_allowed(self) -> bool:
+        if getattr(self, "_spawned", False) or self.is_fork or getattr(self, "_is_teammate", False):
+            return False
+        if not getattr(self, "_interactive_agent", True):
+            return False
+        if self._work_dir is None:
+            return False
+        try:
+            from archcode.history_search import is_authorized
+            return bool(is_authorized(self._work_dir))
+        except Exception:
+            return False
+
+    def _command_stop_available(self) -> bool:
+        manager = getattr(self, "_command_tasks", None)
+        if manager is None or not getattr(self, "_allow_background_commands", True):
+            return False
+        if getattr(self, "_spawned", False) or self.is_fork:
+            return False
+        try:
+            return bool(manager.has_active())
+        except Exception:
+            return False
+
+    async def _run_background_bash(self, args: dict, *, tool_call_id: str = "") -> ToolResult:
+        """Start a managed background command (M6 AC-27). Never treats launch as success."""
+        from archcode.command_tasks import sanitize_title
+        manager = getattr(self, "_command_tasks", None)
+        if manager is None:
+            return ToolResult("Error: 后台命令管理未初始化。", is_error=True, status="failed")
+        if getattr(self, "_spawned", False) or self.is_fork:
+            return ToolResult(
+                "Error: 子 Agent / Fork / 团队不提供独立后台命令，请使用前台 Bash。",
+                is_error=True, status="failed",
+            )
+        if not getattr(self, "_allow_background_commands", True):
+            return ToolResult(
+                "Error: 当前非交互模式（-p）不允许独立后台命令，请使用前台 Bash。",
+                is_error=True, status="failed",
+            )
+        if self._plan_mode:
+            return ToolResult("Error: 计划模式严格只读，禁止启动后台命令。", is_error=True, status="failed")
+        command = str(args.get("command") or "").strip()
+        if not command:
+            return ToolResult("Error: 后台命令不能为空。", is_error=True, status="failed")
+        session_id = manager.session_id
+        if not session_id:
+            conversation = self._current_conversation
+            session_id = getattr(conversation, "session_id", "") or ""
+            if session_id:
+                manager.bind_session(session_id)
+        turn_id = ""
+        try:
+            from archcode.turns import current as _turn_current
+            turn = _turn_current.get()
+            turn_id = getattr(turn, "id", "") or ""
+        except Exception:
+            turn_id = ""
+        description = str(args.get("description") or "").strip()
+        title = sanitize_title(description or command)
+        from archcode.tools.bash import command_name as _command_name
+        _vname = _command_name(command)
+        verify_name = _vname if _vname != "Bash" else ""
+        try:
+            rec = await manager.start(
+                command,
+                session_id=session_id,
+                turn_id=turn_id,
+                tool_call_id=tool_call_id,
+                title=title,
+                timeout=args.get("timeout"),
+                cwd=str(self._work_dir) if self._work_dir is not None else None,
+                verify_name=verify_name,
+            )
+        except (RuntimeError, ValueError) as exc:
+            return ToolResult(f"Error: {exc}", is_error=True, status="failed")
+        return ToolResult(
+            "后台任务已启动\n\n"
+            f"任务 ID  {rec.task_id}\n"
+            f"任务名称  {rec.title}\n"
+            "当前状态  running\n\n"
+            "可使用 TaskGet 查看进度与结果，TaskStop 停止任务（需要确认）。",
+            is_error=False, status="success",
+        )
+
+    @staticmethod
+    def _count_user_messages(conversation: Any) -> int:
+        total = 0
+        for message in getattr(conversation, "history", []) or []:
+            if getattr(message, "role", "") != "user":
+                continue
+            if getattr(message, "tool_results", None):
+                continue
+            if not str(getattr(message, "content", "") or "").strip():
+                continue
+            source = getattr(message, "source", "user") or "user"
+            if source in ("user", "delegated"):
+                total += 1
+        return total
+
+    def _guard_version(self, tool_name: str, args: dict[str, Any]) -> str:
+        """File version marker so unchanged reads after a modification do not
+        count as repetitions (M6 AC-25)."""
+        if tool_name != "ReadFile":
+            return ""
+        target = str(args.get("file_path") or "")
+        if not target or target.startswith("memory://"):
+            return ""
+        try:
+            base = self._work_dir or Path.cwd()
+            path = Path(target)
+            if not path.is_absolute():
+                path = base / path
+            stat = path.stat()
+            return f"v:{stat.st_mtime_ns}:{stat.st_size}"
+        except (OSError, ValueError):
+            return "v:missing"
 
     @property
     def memory_manager(self) -> MemoryManager | None:
@@ -562,7 +843,18 @@ class Agent:
         if self._tool_registry is None:
             return None
         protocol = self._client.protocol
-        schemas = self._tool_registry.get_all_schemas(protocol)
+        # Plan-only tools (SubmitPlan) are visible only to the interactive main
+        # agent while the plan flow is active, so the default 15 tools stay
+        # unchanged in normal mode.
+        allow_plan_tools = self._plan_mode and not self._spawned and not self.is_fork
+        schemas = self._tool_registry.get_all_schemas(protocol, include_plan_only=allow_plan_tools)
+        # TaskStop 仅在存在可停止的后台命令时对主 Agent 可见（默认工具数量不变）
+        if not self._command_stop_available():
+            schemas = [s for s in schemas if s.get("name") != "TaskStop"]
+        # M6 AC-30: 未授权 / 子 Agent / 非交互模式下 SessionSearch 不可见
+        if not self._history_search_allowed():
+            schemas = [s for s in schemas
+                       if not getattr(self._tool_registry.get(s.get("name", "")), "requires_history_auth", False)]
         effective = self._effective_allowed_tools()
         if effective is not None and schemas:
             schemas = [
@@ -804,6 +1096,41 @@ class Agent:
             )
             return
 
+        if getattr(tool, "requires_history_auth", False) and not self._history_search_allowed():
+            yield (
+                ToolResult(
+                    "Error: 当前项目未开启历史会话检索授权，或当前 Agent / 模式不允许主动检索历史会话。",
+                    is_error=True, status="failed",
+                ),
+                time.monotonic() - start,
+                False,
+            )
+            return
+
+        if tc.tool_name == "TaskStop" and not self._command_stop_available():
+            yield (
+                ToolResult(
+                    "Error: 当前没有可停止的后台命令，或当前 Agent 无权停止后台命令。",
+                    is_error=True, status="failed",
+                ),
+                time.monotonic() - start,
+                False,
+            )
+            return
+
+        if getattr(tool, "plan_only", False) and (
+            not self._plan_mode or self._spawned or self.is_fork or not self._plan_id
+        ):
+            yield (
+                ToolResult(
+                    output=f"Error: 工具 '{tc.tool_name}' 仅在计划模式的主 Agent 中可用",
+                    is_error=True,
+                ),
+                time.monotonic() - start,
+                False,
+            )
+            return
+
         # ── Skill 工具边界守卫(0.6 执行层强制):激活 Skill 声明了 allowedTools 时,
         # 集合外的工具直接拒绝(系统工具豁免)。守卫排在权限之前——边界属于能力可见性。
         effective = self._effective_allowed_tools()
@@ -868,9 +1195,9 @@ class Agent:
             if getattr(tool, "is_skill_tool", False):
                 if self._permission_checker.mode == PermissionMode.PLAN:
                     decision = Decision(
-                        effect="ask",
-                        reason="Skill 专属工具在 Plan 模式下需要确认(保持只读契约)",
-                        layer="skill_plan",
+                        effect="deny",
+                        reason="Plan 模式严格只读：Skill 专属工具在计划阶段不可用",
+                        layer="plan_deny",
                     )
                 else:
                     decision = Decision(
@@ -1004,18 +1331,107 @@ class Agent:
                     diagnostic("approval", "allowed", tc.tool_name)
                     # 允许 → 继续执行工具（透传到下面）
 
+        # ── M6 AC-24: SubmitPlan 提交审阅（接入既有 HITL 机制）──────────
+        plan_result: ToolResult | None = None
+        if tc.tool_name == "SubmitPlan":
+            submission = self._prepare_plan_submission(normalized_args)
+            if isinstance(submission, ToolResult):
+                yield submission, time.monotonic() - start, False
+                return
+            future: asyncio.Future = asyncio.Future()
+            req = PermissionRequest(
+                tool_name="SubmitPlan",
+                category="read",
+                reason=f"请审阅实施计划《{submission['title']}》",
+                future=future,
+                question=self._plan_review_question(submission),
+                options=[
+                    {"label": "批准并实施", "value": "approve"},
+                    {"label": "提出修改", "value": "revise"},
+                    {"label": "暂不执行", "value": "defer"},
+                ],
+                multi_select=False,
+                plan=dict(submission),
+            )
+            yield req
+            diagnostic("approval", "asked", "SubmitPlan")
+            value = await wait_hitl_answer(future, self._abort_event)
+            if value is HITL_ABORTED:
+                diagnostic("approval", "aborted", "SubmitPlan")
+                plan_result = ToolResult(
+                    "Error: 等待计划审阅时任务被取消，计划文件已保存并保持待审阅状态。",
+                    is_error=True,
+                )
+            else:
+                diagnostic("approval", "answered", "SubmitPlan")
+                plan_result = self._resolve_plan_submission(submission, value)
+
         # ── 执行工具(§18.8 步骤 11) ──
+        # M6 AC-26: unified budget / cooperative cancellation / outcome status.
+        from archcode.tools.base import ToolCancelled, ToolTimeout
+        budget = None
+        if plan_result is None and not isinstance(tool, Bash):
+            from archcode.tool_runtime import budget_for
+            if isinstance(tool, (FileTool, Glob, Grep)):
+                tool._abort = self._abort_event
+            budget = budget_for(tc.tool_name, getattr(tool, "category", "read"))
+            if budget is not None and isinstance(tool, (FileTool, Glob, Grep)):
+                tool._deadline = time.monotonic() + budget
         try:
-            if self._abort_event.is_set():
-                result = ToolResult("Cancelled before execution", is_error=True)
+            if plan_result is not None:
+                result = plan_result
+            elif self._abort_event.is_set():
+                result = ToolResult("Cancelled before execution", is_error=True, status="cancelled")
+            elif tc.tool_name == "Bash" and normalized_args.get("run_in_background"):
+                result = await self._run_background_bash(normalized_args, tool_call_id=tc.tool_id)
             elif isinstance(tool, Bash):
                 result = await tool.execute(params, abort=self._abort_event)
+            elif budget is not None:
+                try:
+                    result = await asyncio.wait_for(tool.execute(params), timeout=budget + 1.0)
+                except ToolCancelled:
+                    result = ToolResult(
+                        "Error: 工具执行已取消，操作未确认完成，结果不完整。",
+                        is_error=True, status="cancelled",
+                    )
+                except (ToolTimeout, asyncio.TimeoutError):
+                    if tc.tool_name.startswith("mcp_"):
+                        result = ToolResult(
+                            "Error: 外部工具调用超时，结果未知（可能已在远端执行），"
+                            "请核对实际状态后再决定是否重试，不要盲目重复调用。",
+                            is_error=True, status="outcome_unknown",
+                        )
+                    elif isinstance(tool, FileTool) and getattr(tool, "category", "") != "read":
+                        result = ToolResult(
+                            "Error: 文件操作超时，尚未提交修改，原文件保持不变。",
+                            is_error=True, status="timed_out",
+                        )
+                    else:
+                        result = ToolResult(
+                            "Error: 工具执行超时，结果不完整，请缩小范围或调整参数后重试。",
+                            is_error=True, status="timed_out",
+                        )
             else:
-                result = await tool.execute(params)
+                try:
+                    result = await tool.execute(params)
+                except ToolCancelled:
+                    if isinstance(tool, FileTool):
+                        msg = "Error: 文件操作已取消，未提交修改，原文件保持不变。"
+                    else:
+                        msg = "Error: 工具执行已取消，结果不完整。"
+                    result = ToolResult(msg, is_error=True, status="cancelled")
+                except ToolTimeout:
+                    if isinstance(tool, FileTool):
+                        msg = "Error: 文件操作超时，尚未提交修改，原文件保持不变。"
+                    else:
+                        msg = "Error: 工具执行超时，结果不完整，请缩小范围后重试。"
+                    result = ToolResult(msg, is_error=True, status="timed_out")
         except ValidationError as e:
-            result = ToolResult(output=f"Error: invalid arguments: {e}", is_error=True)
+            result = ToolResult(output=f"Error: invalid arguments: {e}", is_error=True, status="failed")
         except Exception as e:
-            result = ToolResult(output=f"Tool execution error: {e}", is_error=True)
+            result = ToolResult(output=f"Tool execution error: {e}", is_error=True, status="failed")
+        if not getattr(result, "status", ""):
+            result.status = "failed" if result.is_error else "success"
 
         # ── observe: post_tool_use / post_tool_use_failure(§18.8 步骤 13) ──
         if self._hook_engine is not None:
@@ -1048,7 +1464,195 @@ class Agent:
             )
         else:
             log.debug("tool ok: %s elapsed=%.2fs", tc.tool_name, time.monotonic() - start)
+        # M6 AC-25: advisory repetition reminder (never blocks, never errors).
+        try:
+            reminder = self._guard.observe(
+                tc.tool_name, normalized_args, result.output, bool(result.is_error),
+                self._guard_version(tc.tool_name, normalized_args),
+            )
+            if reminder is not None:
+                if reminder["message"] not in result.output:
+                    result.output = result.output.rstrip() + "\n\n" + reminder["message"]
+                result.guard = {
+                    "tool": reminder["tool"], "count": reminder["count"],
+                    "level": reminder["level"], "message": reminder["message"],
+                }
+                diagnostic("guard", "reminder", tc.tool_name,
+                           count=reminder["count"], level=reminder["level"])
+        except Exception:  # Guard 内部错误不影响工具执行
+            log.warning("repetition guard failed", exc_info=False)
         yield result, time.monotonic() - start, False
+
+    def _prepare_plan_submission(self, args: dict[str, Any]):
+        """Validate plan file + structured fields and record a review revision."""
+        from archcode.plans import REVIEW, plan_content_hash
+        store = self._get_plan_store()
+        if not self._plan_mode or not self._plan_id or not self._plan_path or store is None:
+            return ToolResult(
+                "Error: SubmitPlan 仅在计划模式下可用，且需要有效的计划文件。", is_error=True
+            )
+        ok, why = store.validate(self._plan_id)
+        if not ok:
+            return ToolResult(
+                f"Error: 无法提交计划：{why}。请先完善计划文件 {self._plan_path} 再提交。",
+                is_error=True,
+            )
+        title = str(args.get("title") or "").strip()
+        summary = str(args.get("summary") or "").strip()
+        raw_steps = args.get("steps") or []
+        raw_acc = args.get("acceptance") or []
+        steps = [str(item).strip() for item in raw_steps
+                 if isinstance(item, str) and str(item).strip()]
+        acceptance = [str(item).strip() for item in raw_acc
+                      if isinstance(item, str) and str(item).strip()]
+        if not title:
+            return ToolResult("Error: title 不能为空", is_error=True)
+        if len(title) > 200 or len(summary) > 2000:
+            return ToolResult("Error: title 或 summary 过长", is_error=True)
+        if not steps:
+            return ToolResult("Error: steps 至少需要一个实施步骤", is_error=True)
+        if len(steps) > 30 or any(len(item) > 500 for item in steps):
+            return ToolResult("Error: steps 过多或单个步骤过长（最多 30 步，每步 500 字符）", is_error=True)
+        if len(acceptance) > 20 or any(len(item) > 300 for item in acceptance):
+            return ToolResult("Error: acceptance 过多或单项过长（最多 20 项，每项 300 字符）", is_error=True)
+        rec = store.load(self._plan_id)
+        if rec is None:
+            return ToolResult("Error: 计划记录不存在，请重新进入计划模式。", is_error=True)
+        body = store.read_body(self._plan_id) or ""
+        rec.title = title
+        rec.summary = summary
+        rec.steps = steps
+        rec.acceptance = acceptance
+        rec.revision = max(0, int(rec.revision or 0)) + 1
+        rec.status = REVIEW
+        rec.decision = None
+        rec.approved_at = None
+        rec.content_hash = plan_content_hash(body, rec)
+        store.save(rec)
+        self._plan_state = REVIEW
+        self._notify_plan(kind="plan_submitted")
+        return {
+            "plan_id": rec.plan_id,
+            "revision": rec.revision,
+            "content_hash": rec.content_hash,
+            "title": title,
+            "summary": summary,
+            "steps": steps,
+            "acceptance": acceptance,
+            "path": str(self._plan_path),
+        }
+
+    @staticmethod
+    def _plan_review_question(sub: dict) -> str:
+        lines = [f"审阅实施计划《{sub['title']}》（修订 {sub['revision']}）"]
+        if sub.get("summary"):
+            lines += ["", sub["summary"]]
+        lines += ["", "实施步骤:"]
+        lines += [f"{i}. {step}" for i, step in enumerate(sub.get("steps", []), 1)]
+        if sub.get("acceptance"):
+            lines += ["", f"验收项 {len(sub['acceptance'])} 条"]
+        return "\n".join(lines)
+
+    @staticmethod
+    def _normalize_plan_decision(value):
+        """Map HITL answer (dict / TUI label / bool / free text) to an action."""
+        feedback = ""
+        action = ""
+        if isinstance(value, dict):
+            action = str(value.get("action") or "").strip().lower()
+            feedback = str(value.get("feedback") or "").strip()
+        elif value is True:
+            action = "approve"
+        elif value is False:
+            action = "defer"
+        elif isinstance(value, str):
+            text = value.strip()
+            mapping = {
+                "批准并实施": "approve", "批准": "approve", "approve": "approve",
+                "提出修改": "revise", "修改": "revise", "revise": "revise",
+                "暂不执行": "defer", "暂不": "defer", "defer": "defer",
+            }
+            if text in mapping:
+                action = mapping[text]
+            elif text:
+                action, feedback = "revise", text
+        if action not in ("approve", "revise", "defer"):
+            action = "defer" if not feedback else "revise"
+        return action, feedback[:4000]
+
+    def _resolve_plan_submission(self, sub: dict, value: Any) -> ToolResult:
+        from archcode.plans import APPROVED, DRAFTING, PAUSED, plan_content_hash
+        store = self._get_plan_store()
+        if store is None or not self._plan_id:
+            return ToolResult("Error: 计划存储不可用。", is_error=True)
+        rec = store.load(self._plan_id)
+        if rec is None or rec.plan_id != sub.get("plan_id"):
+            return ToolResult("Error: 计划记录已失效，请重新进入计划模式。", is_error=True)
+        action, feedback = self._normalize_plan_decision(value)
+        body = store.read_body(rec.plan_id) or ""
+        current_hash = plan_content_hash(body, rec)
+        stale = bool(rec.content_hash) and current_hash != rec.content_hash
+        stamp = int(time.time() * 1000)
+        if action == "approve":
+            if stale:
+                rec.status = DRAFTING
+                rec.content_hash = ""
+                store.save(rec)
+                self._plan_state = DRAFTING
+                self._notify_plan(kind="plan_decision")
+                return ToolResult(
+                    "Error: 计划文件在提交审阅后已被修改，旧批准请求失效。"
+                    "请重新调用 SubmitPlan 提交当前计划内容。",
+                    is_error=True,
+                )
+            rec.status = APPROVED
+            rec.approved_at = stamp
+            rec.decision = {"action": "approve", "feedback": feedback, "at": stamp}
+            rec.content_hash = current_hash
+            store.save(rec)
+            restore_mode = (self._plan_previous_mode or PermissionMode.DEFAULT).value
+            self.exit_plan(status="approved")
+            self._notify_plan(kind="plan_decision")
+            return ToolResult(
+                f"用户已批准实施计划《{rec.title}》（plan_id: {rec.plan_id}，revision: {rec.revision}）。\n"
+                f"已退出计划模式并恢复权限模式：{restore_mode}。\n"
+                f"计划文件：{sub.get('path', '')}\n"
+                "请立即按计划开始实施：先读取计划文件确认内容，并用 TodoWrite 跟踪步骤"
+                "（每个步骤内容以「1. 」「2. 」编号对应计划步骤）。"
+                "修改文件与执行命令仍需遵守当前权限模式与审批规则。",
+                is_error=False,
+            )
+        if action == "revise":
+            rec.status = DRAFTING
+            rec.decision = {"action": "revise", "feedback": feedback, "at": stamp}
+            store.save(rec)
+            self._plan_state = DRAFTING
+            self._notify_plan(kind="plan_decision")
+            if feedback:
+                text = (
+                    f"用户选择修改计划，反馈意见：\n{feedback}\n\n"
+                    f"请保持计划模式只读，修改计划文件 {sub.get('path', '')}，"
+                    "完成后再次调用 SubmitPlan 提交审阅。"
+                )
+            else:
+                text = (
+                    "用户希望修改计划但尚未给出具体意见。请先询问需要调整的内容"
+                    "（可使用 AskUserQuestion），然后在计划模式下修改计划文件并再次调用 SubmitPlan。"
+                )
+            return ToolResult(text, is_error=False)
+        rec.status = PAUSED
+        rec.decision = {"action": "defer", "feedback": feedback, "at": stamp}
+        store.save(rec)
+        restore_mode = (self._plan_previous_mode or PermissionMode.DEFAULT).value
+        self._plan_defer = True
+        self.exit_plan(status="paused")
+        self._notify_plan(kind="plan_decision")
+        return ToolResult(
+            f"用户选择暂不执行。计划《{rec.title}》已保存（revision {rec.revision}），"
+            f"已退出计划模式并恢复权限模式：{restore_mode}。\n"
+            "请立即停止当前任务，不要再修改项目文件或继续调用工具；用户可在计划面板中再次审阅并批准。",
+            is_error=False,
+        )
 
     def _record_recovery_data(
         self, tool: Any, tc: ToolCallComplete, result: ToolResult
@@ -1197,6 +1801,7 @@ class Agent:
         self,
         user_input: str,
         conversation: ConversationManager,
+        *, attachments=None, vision_summary="",
     ) -> AsyncIterator[AgentEvent]:
         client = self._client
         recorder = self._progress_recorder
@@ -1225,7 +1830,9 @@ class Agent:
         # 否则本条消息的第一次 LLM 调用就会被 API 400 拒绝。
         seal_dangling_tool_calls(conversation)
         # SubAgentRunner / fork 已将任务放入历史，空串表示沿用该任务。
-        if user_input.strip():
+        if attachments:
+            conversation.add_user(user_input, attachments=attachments, vision_summary=vision_summary)
+        elif user_input.strip():
             conversation.add_user(user_input)
 
         # 日志关联(logging plan):有会话 ID 时重绑 session 列;
@@ -1247,6 +1854,17 @@ class Agent:
             hook_ctx = self._build_hook_context("turn_start", "", {}, message=user_input)
             await self._hook_engine.observe("turn_start", hook_ctx)
 
+        # M6 AC-25: each new user turn starts with a fresh repetition state.
+        self._guard.reset()
+        self._guard_user_count = self._count_user_messages(conversation)
+        # M6 AC-30: per-turn history search query budget resets each new user turn.
+        try:
+            if self._tool_registry is not None:
+                _search_tool = self._tool_registry.get("SessionSearch")
+                if _search_tool is not None and hasattr(_search_tool, "reset_turn"):
+                    _search_tool.reset_turn()
+        except Exception:
+            pass
         iteration = 0
         consecutive_unknown = 0
         final_text = ""
@@ -1277,6 +1895,11 @@ class Agent:
                 drain = getattr(self, "_steering", None)
                 if drain and not abort.is_set():
                     drain(conversation)
+                # 用户补充了新的约束(steering/新消息) → 重置无进展判断
+                current_user_count = self._count_user_messages(conversation)
+                if current_user_count > self._guard_user_count:
+                    self._guard.reset()
+                    self._guard_user_count = current_user_count
                 iteration += 1
 
                 # 用户主动打断:每轮开头检查,避免半路强行 cancel SDK 请求
@@ -1322,7 +1945,12 @@ class Agent:
 
                 # ── MCP 延迟工具注入(独立于 plan_mode,每轮都注) ────
                 if self._tool_registry is not None:
-                    deferred_names = self._tool_registry.get_deferred_tool_names()
+                    deferred_names = []
+                    for _name in self._tool_registry.get_deferred_tool_names():
+                        _tool = self._tool_registry.get(_name)
+                        if getattr(_tool, "requires_history_auth", False) and not self._history_search_allowed():
+                            continue
+                        deferred_names.append(_name)
                     if deferred_names:
                         conversation.add_system_reminder(
                             "以下工具可通过 ToolSearch 加载(完整 schema 默认不发):\n"
@@ -1793,6 +2421,8 @@ class Agent:
                                 output=result.output,
                                 is_error=result.is_error,
                                 elapsed=elapsed,
+                                guard=getattr(result, "guard", None),
+                                status=getattr(result, "status", "") or "",
                             )
                     else:
                         # 串行执行：async for 处理 _execute_tool 的 yield
@@ -1831,6 +2461,8 @@ class Agent:
                                 output=result.output,
                                 is_error=result.is_error,
                                 elapsed=elapsed,
+                                guard=getattr(result, "guard", None),
+                                status=getattr(result, "status", "") or "",
                             )
 
                 # 连续未知工具超过 3 次 → 退出
@@ -1845,6 +2477,18 @@ class Agent:
                 # 将 tool results 写回对话，进入下一轮
                 conversation.add_tool_results_message(tool_results)
                 yield TurnComplete(turn=iteration)
+                if self._plan_defer:
+                    # 用户选择“暂不执行”：结束当前模型执行，不继续调用模型
+                    self._plan_defer = False
+                    conversation.add_assistant_message(
+                        "已将计划暂存，尚未开始实施。可在计划面板中再次审阅并批准。",
+                        completes_user_turn=True,
+                    )
+                    yield LoopComplete(
+                        total_turns=iteration,
+                        text="已将计划暂存，尚未开始实施。可在计划面板中再次审阅并批准。",
+                    )
+                    return
         finally:
             seal_dangling_tool_calls(conversation)
             report_context()

@@ -119,6 +119,6 @@ function Detail({ workspace, file }: { workspace: string; file: GitFile }) {
   if (!patch.diff) return <div className={styles.message}>没有文本差异</div>
   return <div className={styles.detail}>
     {file.status === 'U' && <div>合并冲突 · 与当前分支版本比较</div>}
-    <DiffBlock path={file.path} diff={patch.diff} truncated={patch.truncated} />
+    <DiffBlock review={file.group} path={file.path} diff={patch.diff} truncated={patch.truncated} />
   </div>
 }

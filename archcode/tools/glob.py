@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
 from archcode.permissions.sandbox import PathSandbox
-from archcode.tools.base import SKIP_DIRS, Tool, ToolResult
+from archcode.tools.base import SKIP_DIRS, Tool, ToolResult, ToolCancelled, ToolTimeout, runtime_check
 
 
 class Glob(Tool):
@@ -37,11 +38,16 @@ class Glob(Tool):
         if not base.exists():
             return ToolResult(output=f"Error: path not found: {params.path}", is_error=True)
         try:
-            matches = sorted(
-                p.relative_to(base).as_posix()
-                for p in base.glob(params.pattern)
-                if self.sandbox.check(str(p))[0] and p.is_file() and not any(part in SKIP_DIRS for part in p.parts)
-            )
+            found: list[str] = []
+            for index, p in enumerate(base.glob(params.pattern)):
+                if index % 64 == 0:
+                    runtime_check(self)
+                    await asyncio.sleep(0)
+                if self.sandbox.check(str(p))[0] and p.is_file() and not any(part in SKIP_DIRS for part in p.parts):
+                    found.append(p.relative_to(base).as_posix())
+            matches = sorted(found)
+        except (ToolCancelled, ToolTimeout):
+            raise
         except Exception as e:
             return ToolResult(output=f"Error: {e}", is_error=True)
         if not matches:

@@ -1,6 +1,8 @@
 import type { Item, TodoItem } from '../types'
 
 export interface Task {
+  attempt?: number
+  retry_of?: string
   id: string
   name: string
   role?: string
@@ -22,6 +24,11 @@ export interface Task {
   activity?: string
   result_preview?: string
   cancellable?: boolean
+  kind?: 'command' | string
+  title?: string
+  exit_code?: number | null
+  started_at?: number
+  ended_at?: number | null
   steps?: { label: string; status: string; elapsed?: number }[]
   truncated?: boolean
   context?: {
@@ -61,7 +68,8 @@ export interface FileAccess {
 }
 
 export function isActive(t: Task) {
-  return ['running', 'waiting', 'queued', 'pending', 'rate_limited', 'retrying'].includes(t.status)
+  return ['running', 'waiting', 'queued', 'pending', 'rate_limited', 'retrying',
+    'starting', 'created', 'cancelling'].includes(t.status)
 }
 
 export function taskGroups(tasks: Task[]) {

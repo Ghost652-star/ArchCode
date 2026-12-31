@@ -90,6 +90,14 @@ def commit(path: Path, old: Document | None, data: bytes):
     stamp = commit_raw(path, old, data)
     if uid:
         record("written", uid=uid)
+    if turn is not None:
+        try:
+            from archcode.verification import bump_sequence, tree_for_path
+            root = getattr(turn, "root", None)
+            if root is not None:
+                bump_sequence(root, tree_for_path(path, root))
+        except Exception:
+            pass
     return stamp
 
 
@@ -140,12 +148,18 @@ class FileTool(Tool):
         self.sandbox = sandbox or PathSandbox(str(work_dir))
 
     async def execute(self, params):
+        from archcode.tools.base import runtime_check
         try:
             path = self.sandbox.target(params.file_path, read_result=self.category == "read")
             if path.exists() and not path.is_file():
                 raise ValueError("Not a regular file")
             if self.category == "read":
-                return self.read(path, Document.load(path), params)
+                runtime_check(self)
+                doc = Document.load(path)
+                runtime_check(self)
+                return self.read(path, doc, params)
+            # 写入准备阶段可取消/超时；进入原子提交临界区后不再中断
+            runtime_check(self)
             with writing(path):
                 if self.sandbox.target(params.file_path) != path:
                     raise ValueError("Target path changed; check the path again")
@@ -155,6 +169,8 @@ class FileTool(Tool):
                     if self.name != "WriteFile" or path in self.state.reads:
                         raise ValueError("File not found or deleted after read; check the target again")
                     old = None
+                # 临界区前最后一次协作检查：之后 change() 完成原子提交
+                runtime_check(self)
                 return self.change(path, old, params)
         except (OSError, ValueError, RuntimeError) as exc:
             return ToolResult(f"Error: {exc}", is_error=True)

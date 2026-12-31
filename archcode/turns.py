@@ -377,6 +377,11 @@ class Turn:
             else:
                 commit_raw(path, old, data)
             inverse.add("written", uid=uid)
+            try:
+                from archcode.verification import bump_sequence, tree_for_path
+                bump_sequence(self.root, tree_for_path(path, self.root))
+            except Exception:
+                pass
 
 
 def prune(base: Path, *, clear: bool = False, days: int | None = None, now: float | None = None) -> dict:

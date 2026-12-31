@@ -1,4 +1,5 @@
 import {useEffect,useMemo,useState} from 'react'
+import RuntimeResources from './RuntimeResources'
 import {jsonFetch} from '../api'
 import './turn.css'
 
@@ -9,7 +10,7 @@ type Data={settings:Config;providers:{name:string;model:string;protocol?:string}
 type Trace={ts:number;category:string;name:string;state:string;task:string;turn:string;layer?:string;ms?:number;detail?:string}
 
 const BUILTIN=['Explore','Plan','general-purpose']
-const SIZE_LABELS:Record<string,string>={'sessions':'会话历史','checkpoints':'文件检查点','search_index':'搜索索引','usage':'使用统计','tool_results':'工具结果','diagnostics':'诊断日志','memory':'长期记忆','plans':'计划文件','teams':'团队状态','worktrees':'Worktree 副本','debug_log':'调试日志','appearance':'背景壁纸'}
+const SIZE_LABELS:Record<string,string>={'sessions':'会话历史','checkpoints':'文件检查点','search_index':'搜索索引','usage':'使用统计','tool_results':'工具结果','diagnostics':'诊断日志','memory':'长期记忆','artifacts':'交付物记录','plans':'计划文件','jobs':'后台命令日志','teams':'团队状态','worktrees':'Worktree 副本','debug_log':'调试日志','appearance':'背景壁纸'}
 const ROLES:Record<string,string>={main:'主 Agent',sub:'子 Agent',compact:'上下文压缩',memory:'记忆提取'}
 const fmtBytes=(n:number)=>n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KiB':n<1073741824?(n/1048576).toFixed(1)+' MiB':(n/1073741824).toFixed(2)+' GiB'
 
@@ -144,6 +145,10 @@ export default function Operations({workspace,scope,sessionId}:{workspace:string
       }else if(kind==='diagnostics'){
         await jsonFetch('/api/operations/diagnostics?workspace='+encodeURIComponent(workspace),{method:'DELETE'})
         setMessage('详细诊断日志已清理')
+      }else if(kind==='commands'){
+        if(!confirm('清理已结束的后台命令日志与记录？运行中的命令不受影响，项目文件不会被删除。'))return
+        const res=await jsonFetch<{removed:number;freed:number;failed:number}>('/api/operations/commands?workspace='+encodeURIComponent(workspace),{method:'DELETE'})
+        setMessage(`已清理 ${res.removed} 个命令日志，释放 ${fmtBytes(res.freed)}`+(res.failed?`，${res.failed} 个失败`:'，全部成功'))
       }
       reload(v=>v+1)
     }catch(e){setMessage(String(e))}finally{setBusy(false)}
@@ -160,6 +165,7 @@ export default function Operations({workspace,scope,sessionId}:{workspace:string
   const totalSize=Object.values(sizes).reduce((n,v)=>n+(v?.bytes??0),0)
 
   return <div className="turnReport operations">
+      <RuntimeResources/>
     <p role="status">{message}</p>
     <section className="opCards">
       <div><small>总 Token</small><b>{totals.input+totals.output>0?(totals.input+totals.output).toLocaleString():'0'}</b></div>
@@ -290,6 +296,7 @@ export default function Operations({workspace,scope,sessionId}:{workspace:string
         <button disabled={busy} onClick={()=>run('tool-results')}>清理工具结果</button>
         <button disabled={busy} onClick={()=>run('usage')}>清理旧用量</button>
         <button disabled={busy} onClick={()=>run('diagnostics')}>清理诊断日志</button>
+        <button disabled={busy} onClick={()=>run('commands')}>清理命令日志</button>
       </div>
       <p className="opHint">检查点默认保留 {settings.checkpoint_days} 天、单项目 {settings.checkpoint_gib} GiB 上限；清理只删除快照清单与对象，不会删除项目源文件，也不会触碰会话 JSONL。任务运行中不允许清理。</p>
     </details>

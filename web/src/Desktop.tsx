@@ -15,6 +15,31 @@ const enabled=(k:string)=>localStorage.getItem('ac-'+k)!=='off'
 const names:Record<string,string>={install:'程序安装位置',user:'用户配置与记忆',logs:'运行日志',cache:'WebView 缓存',updates:'更新安装包',sessions:'会话',memory:'记忆','session/tool-results':'工具输出',skills:'技能',agents:'智能体','appearance/wallpapers':'壁纸'}
 export function DesktopBar({busy,permission,failed,action}:{busy:boolean;permission:boolean;failed:boolean;action:(key:string)=>void}){
  const previous=useRef(false)
+ const lastActivity=useRef(0)
+ useEffect(()=>{
+   const stream=new EventSource('/api/activities/stream')
+   stream.addEventListener("agent",e=>{
+     const {data}=e as MessageEvent
+     const event=JSON.parse(data)
+     if(event.type!=='activity'||!['task','command','plan'].includes(event.kind)||!event.event_id)return
+     lastActivity.current=Date.now()
+     if(!enabled('tasks'))return
+     const muted=JSON.parse(localStorage.getItem('ac-activity-muted')||'[]')
+     if(muted.includes(event.workspace_id))return
+     const deliver=()=>{
+       const key='ac-notified-events'
+       const seen:string[]=JSON.parse(localStorage.getItem(key)||'[]')
+       if(seen.includes(event.event_id))return
+       localStorage.setItem(key,JSON.stringify([...seen.slice(-99),event.event_id]))
+       const subject=event.kind==='plan'?'计划':event.kind==='command'?'后台命令':'子任务'
+       const state=event.kind==='plan'?'待批准':event.status==='completed'?'已完成':event.status==='cancelled'?'已取消':'需要检查'
+       void native('notify',subject+state+'，请查看活动中心')
+     }
+     if(navigator.locks)void navigator.locks.request('archcode-notifications',deliver)
+     else deliver()
+   })
+   return ()=>stream.close()
+ },[])
  useEffect(()=>{
     native('prefs',localStorage.getItem('ac-close')||'exit')
     if(enabled('automatic') && Date.now()-Number(localStorage.getItem('ac-last-check'))>86400000){
@@ -24,7 +49,7 @@ export function DesktopBar({busy,permission,failed,action}:{busy:boolean;permiss
  },[])
  useEffect(()=>{
     native('busy',busy?'1':'0')
-    if(previous.current&&!busy&&enabled('tasks'))native('notify',failed?'任务失败，请查看会话':'任务已完成')
+    if(previous.current&&!busy&&Date.now()-lastActivity.current>3000&&enabled('tasks'))native('notify',failed?'任务失败，请查看会话':'任务已完成')
     previous.current=busy
  },[busy,failed])
  useEffect(()=>{if(permission&&enabled('permissions'))native('notify','有操作需要你的确认')},[permission])

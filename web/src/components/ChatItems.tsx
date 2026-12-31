@@ -1,3 +1,4 @@
+import { Cards } from './Attachments'
 import {toolIcon, toolSummary as summarizeTool, toolTitle, isMcpTool, TOOL_VERBS} from './toolPresentation'
 import { Activity, Check, ChevronDown, Plug } from 'lucide-react'
 import { createContext, memo, useContext, useLayoutEffect, useEffect, useMemo, useRef, useState } from 'react'
@@ -51,6 +52,8 @@ function fmtElapsed(ms: number): string {
 interface FileActions {
   workspace: string
   onOpenFile: (path: string, line?: number, end?: number) => void
+  sessionId?: string
+  onOpenSession?: (id: string) => void
 }
 
 const FileContext = createContext<FileActions | null>(null)
@@ -66,11 +69,18 @@ function relativeFilePath(raw: string, workspace: string): string | null {
   return relative.split('/').filter((part) => part && part !== '.').join('/') || null
 }
 
-export function ChatItems({ items, runStart, running = false, workspace, onOpenFile }:
+export function ChatItems({ items, runStart, running = false, workspace, onOpenFile, sessionId, onOpenSession }:
   FileActions & { items: Item[]; runStart?: number; running?: boolean }) {
   const opener = useRef(onOpenFile)
   useLayoutEffect(() => { opener.current = onOpenFile }, [onOpenFile])
-  const files = useMemo(() => ({ workspace, onOpenFile: (path: string, line?: number, end?: number) => opener.current(path, line, end) }), [workspace])
+  const sessionOpener = useRef(onOpenSession)
+  useLayoutEffect(() => { sessionOpener.current = onOpenSession }, [onOpenSession])
+  const files = useMemo(() => ({
+    workspace,
+    sessionId,
+    onOpenFile: (path: string, line?: number, end?: number) => opener.current(path, line, end),
+    onOpenSession: (id: string) => sessionOpener.current?.(id),
+  }), [workspace, sessionId])
   const blocks = groupTurns(items, running)
   const previous = useRef({ items, length: blocks.length })
   useEffect(() => { previous.current = { items, length: blocks.length } })
@@ -277,7 +287,7 @@ function ItemView({ item }: { item: Item }) {
         <div className={styles.userRow}>
           <div className={styles.userLine}>
             <CopyButton text={item.text} className={styles.userCopy} />
-            <div className={styles.bubble}>{renderUserText(item.text, files?.onOpenFile)}</div>
+            <div className={styles.bubble}><Cards rows={item.attachments??[]}/>{item.vision_summary&&<details><summary>图片识别结果</summary>{item.vision_summary}</details>}{renderUserText(item.text, files)}</div>
           </div>
           {item.ts ? <div className={styles.userTime}>{fmtTime(item.ts)}</div> : null}
         </div>
@@ -481,10 +491,52 @@ function parseClipHead(head: string): { path: string; line: number; end: number 
   return line >= 1 && end >= line ? { path: match[1], line, end } : null
 }
 
-/** 用户消息里的 @文件引用与代码引用块渲染成 chip/折叠原文(纯展示,消息内容不变)。 */
-function renderUserText(text: string, onOpenFile?: (path: string, line?: number, end?: number) => void) {
+interface HistoryBlock {
+  title: string
+  role: string
+  when: string
+  scope: string
+  sid: string
+  offset: number
+  content: string
+}
+
+/** M6 AC-31: sent history reference snapshot + live source status. */
+function HistoryRefCard({ block, ctx }: { block: HistoryBlock; ctx: FileActions | null }) {
+  const [state, setState] = useState<'loading' | 'ok' | 'gone' | 'unknown'>('loading')
+  const sessionId = ctx?.sessionId
+  useEffect(() => {
+    if (!sessionId) { setState('unknown'); return }
+    const controller = new AbortController()
+    const params = new URLSearchParams({ session_id: sessionId, source: block.sid, offset: String(block.offset) })
+    fetch('/api/history-ref/status?' + params, { signal: controller.signal })
+      .then(r => r.ok ? r.json() : Promise.reject(new Error(String(r.status))))
+      .then((d: { valid?: boolean }) => setState(d.valid ? 'ok' : 'gone'))
+      .catch(() => { if (!controller.signal.aborted) setState('unknown') })
+    return () => controller.abort()
+  }, [sessionId, block.sid, block.offset])
+  return <details className="userClip historyRefCard" data-source-state={state}>
+    <summary>历史引用 · {block.title} · {block.role} · {block.when}{block.scope === '选中片段' ? ' · 片段' : ''}</summary>
+    <div className="historyRefMeta">
+      {state === 'ok' && ctx?.onOpenSession && <button type="button" className="userClipGo" onClick={() => ctx.onOpenSession?.(block.sid)}>打开来源会话</button>}
+      {state === 'gone' && <span className="userClipGo">来源会话已失效（保留发送时快照）</span>}
+      <span>发送时快照，不随原会话更新 · 会话 {block.sid.slice(0, 8)}#{block.offset}</span>
+    </div>
+    <pre>{block.content}</pre>
+  </details>
+}
+
+/** 用户消息里的 @文件引用、代码引用块与历史消息引用渲染成 chip/折叠原文(纯展示,消息内容不变)。 */
+function renderUserText(text: string, ctx?: FileActions | null) {
+  const onOpenFile = ctx?.onOpenFile
+  const refs: HistoryBlock[] = []
+  let working = text.replace(/\n\n\[历史消息引用 \d+ · ([^·\n]+?) · (用户消息|助手回复) · ([^·\n]+?) · (整条消息|选中片段) · 会话 ([^#\]\n]+)#(\d+)\]\n([\s\S]*?)\n\[\/历史消息引用 \d+\]/g,
+    (_m, title, role, when, scope, sid, offset, content) => {
+      refs.push({ title, role, when, scope, sid, offset: Number(offset), content })
+      return `\u0001${refs.length - 1}\u0001`
+    })
   const blocks: Array<{ head: string; body: string }> = []
-  const plain = text.replace(/\n\n引用 ([^\n]+)\n```\n([\s\S]*?)\n```/g, (_m, head, body) => {
+  working = working.replace(/\n\n引用 ([^\n]+)\n```\n([\s\S]*?)\n```/g, (_m, head, body) => {
     blocks.push({ head, body })
     return `\u0000${blocks.length - 1}\u0000`
   })
@@ -495,20 +547,25 @@ function renderUserText(text: string, onOpenFile?: (path: string, line?: number,
       <span key={i}>{part}</span>
     ),
   )
-  if (!blocks.length) return renderPlain(text)
-  const pieces = plain.split(/\u0000(\d+)\u0000/g)
-  return <>{pieces.map((piece, i) => i % 2 === 0
-    ? <span key={i}>{renderPlain(piece)}</span>
-    : (() => {
-        const block = blocks[Number(piece)]
-        const target = parseClipHead(block.head)
-        return <details key={i} className="userClip" open={false}>
-          <summary>{block.head}</summary>
-          {target && onOpenFile && <button type="button" className="userClipGo"
-            onClick={() => onOpenFile(target.path, target.line, target.end)}>定位原文件 {target.path}:{target.line}-{target.end}</button>}
-          <pre>{block.body}</pre>
-        </details>
-      })())}</>
+  if (!blocks.length && !refs.length) return renderPlain(text)
+  const pieces = working.split(/(\u0000\d+\u0000|\u0001\d+\u0001)/g)
+  return <>{pieces.map((piece, i) => {
+    if (!piece) return null
+    if (piece.startsWith('\u0001') && piece.endsWith('\u0001')) {
+      return <HistoryRefCard key={i} block={refs[Number(piece.slice(1, -1))]} ctx={ctx ?? null} />
+    }
+    if (piece.startsWith('\u0000') && piece.endsWith('\u0000')) {
+      const block = blocks[Number(piece.slice(1, -1))]
+      const target = parseClipHead(block.head)
+      return <details key={i} className="userClip" open={false}>
+        <summary>{block.head}</summary>
+        {target && onOpenFile && <button type="button" className="userClipGo"
+          onClick={() => onOpenFile(target.path, target.line, target.end)}>定位原文件 {target.path}:{target.line}-{target.end}</button>}
+        <pre>{block.body}</pre>
+      </details>
+    }
+    return <span key={i}>{renderPlain(piece)}</span>
+  })}</>
 }
 
 /** 工具动词映射:过程行用动作词而非英文工具名(观感对齐参考形态)。 */

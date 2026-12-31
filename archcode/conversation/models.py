@@ -42,6 +42,8 @@ class Message:
     created_at: int = field(default_factory=lambda: int(time.time() * 1000))
     source: str = field(default="internal", compare=False)
 
+    attachments: list[dict] = field(default_factory=list)
+    vision_summary: str = ""
     task_snapshot: dict = field(default_factory=dict, compare=False, repr=False)
 
     @property
@@ -56,7 +58,13 @@ _CHARS_PER_TOKEN = 3.5
 def estimate_tokens(messages: list[Message]) -> int:
     total = 0
     for message in messages:
-        total += len(message.content)
+        total += len(message.content) + len(message.vision_summary)
+        if message.attachments:
+            from archcode.attachments.vision import active
+            ctx = active.get()
+            total += sum(150 + len(r["name"]) for r in message.attachments)
+            if ctx and ctx["refs"] is message.attachments:
+                total += int(4096 * len(ctx["images"]) * _CHARS_PER_TOKEN)
         for thinking_block in message.thinking_blocks:
             total += len(thinking_block.thinking)
         for tool_use in message.tool_uses:

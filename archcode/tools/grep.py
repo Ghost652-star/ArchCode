@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
 from archcode.permissions.sandbox import PathSandbox
-from archcode.tools.base import SKIP_DIRS, Tool, ToolResult
+from archcode.tools.base import SKIP_DIRS, Tool, ToolResult, runtime_check
 
 
 class Grep(Tool):
@@ -46,16 +47,23 @@ class Grep(Tool):
         if not glob_pattern.startswith("**/"):
             glob_pattern = "**/" + glob_pattern
         results: list[str] = []
+        scanned = 0
         for file_path in sorted(base.glob(glob_pattern)):
             if not self.sandbox.check(str(file_path))[0] or not file_path.is_file():
                 continue
             if any(part in SKIP_DIRS for part in file_path.parts):
                 continue
+            scanned += 1
+            if scanned % 4 == 0:
+                runtime_check(self)
+                await asyncio.sleep(0)
             try:
                 text = file_path.read_text(encoding="utf-8", errors="ignore")
             except (OSError, UnicodeDecodeError):
                 continue
             for line_num, line in enumerate(text.splitlines(), 1):
+                if line_num % 512 == 0:
+                    runtime_check(self)
                 if regex.search(line):
                     rel = file_path.relative_to(base).as_posix()
                     results.append(f"{rel}:{line_num}:{line}")

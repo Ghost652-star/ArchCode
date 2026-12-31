@@ -1,3 +1,4 @@
+import {patchRevision} from '../gitApi'
 import { useCallback, useEffect, useReducer, useRef, useState } from 'react'
 import { api, ApiError } from '../api'
 import { SessionState, type PendingMessage } from '../state/sessionState'
@@ -22,6 +23,8 @@ export function useSessions(notify: (message: string) => void) {
   }, [])
   const [offline, setOffline] = useState(false)
   const [runs, setRuns] = useState<ServerState['runs']>([])
+  const occupiedIdsRef = useRef<string[]>([])  // M7 AC-34: 后台占用会话
+  const [occupiedIds, setOccupiedIds] = useState<string[]>([])
   const [model, setModel] = useState<Awaited<ReturnType<typeof api.model>>>({ current: '', providers: [] })
   const [files, setFiles] = useState<Record<string, number>>({})
 
@@ -46,11 +49,11 @@ export function useSessions(notify: (message: string) => void) {
     },
   })
 
-  async function open(ws: string, requested?: string, fresh = false, initialDraft?: string) {
+  async function open(ws: string, requested?: string, fresh = false, initialDraft?: string, files?:import('../components/Attachments').Attachment[]) {
     const token = ++navigation.current
     const previous = selections.get(ws)
     const emptyDraft = previous?.id.startsWith('draft-') && !previous.sending &&
-      !previous.runId && !previous.draft && !previous.retry
+      !previous.attachments.length && !previous.uploads.length && !previous.runId && !previous.draft && !previous.retry
     if (fresh && previous === active.current && emptyDraft) return
     let id = fresh ? null : requested ?? previous?.id ?? lastSession(ws)
     try {
@@ -83,6 +86,7 @@ export function useSessions(notify: (message: string) => void) {
         }
       }
       if (token !== navigation.current) return
+      if(files) session.attachments=files
       if(initialDraft) session.setDraft(initialDraft)
       active.current = session
       session.unread = false
@@ -128,8 +132,34 @@ export function useSessions(notify: (message: string) => void) {
     s.retry = undefined
     update()
     try {
-      const result = await api.chat(s.id, message.text, message.clientId, message.references, message.clips)
+      const reviewKey=s.reviewKey
+      const notes=(message.clips??[]).filter(c=>c.comment!==undefined)
+      for(const note of notes){
+        if(!note.review)continue
+        const query=new URLSearchParams({workspace:s.workspace,path:note.path})
+        let url='/api/git/diff?'+query+'&group='+encodeURIComponent(note.review)
+        if(note.review.startsWith('wt:'))url='/api/worktree-results/'+encodeURIComponent(note.review.slice(3))+'/diff?'+query
+        const response=await fetch(url)
+        if(!response.ok)throw Error('批注来源不可用，请重新选择 '+note.path)
+        const {diff}=await response.json() as {diff:string}
+        const digest=patchRevision(diff)
+        if(digest!==note.digest)throw Error('差异已变化，请重新选择 '+note.path)
+      }
+      const result = await api.chat(s.id, message.text, message.clientId, message.references, message.clips,message.attachments?.map(r=>r.id),message.preflight,message.historyRefs)
+      if(notes.length){
+        try{if(localStorage.getItem(reviewKey)===JSON.stringify(notes))localStorage.removeItem(reviewKey)}catch{}
+      }
       rename(s, result.session_id)
+      if (typeof result.plan_mode === 'boolean') {
+        s.perm = { mode: result.mode || s.perm.mode, planMode: result.plan_mode }
+      }
+      if (result.plan) s.plan = result.plan
+      if (result.command && !result.started) {
+        s.sending = false
+        if (result.message) notify(result.message)
+        update()
+        return
+      }
       if (result.run_id !== s.runId) {
         if (result.duplicate || result.queued) {
           s.sending = false
@@ -152,6 +182,9 @@ export function useSessions(notify: (message: string) => void) {
     if (s.sending || s.loading || s.retry) return false
     void submit(s, s.pending(text))
     s.clips = []
+    s.historyRefs = []
+    s.attachments=[]
+    s.preflight=''
     return true
   }
 
@@ -193,6 +226,8 @@ export function useSessions(notify: (message: string) => void) {
         if (signal.aborted) return
         setOffline(false)
         setRuns(state.runs)
+        occupiedIdsRef.current = state.occupied_session_ids ?? []
+        setOccupiedIds(occupiedIdsRef.current)
         const next = new Map(state.runs.map(r => [r.session_id, r.run_id]))
         if (next.size !== previousRuns.size || state.runs.some(r => previousRuns.get(r.session_id) !== r.run_id)) {
           void refreshSessions()
@@ -223,6 +258,8 @@ export function useSessions(notify: (message: string) => void) {
 
   const statusById: Record<string, { waiting: boolean; unread: boolean; failed: boolean; queued: number }> = {}
   const running = new Set(runs.map(r => r.session_id))
+  // M7 AC-34: 后台占用会话（后台子任务/命令/上传/审批/排队/未知结果）由服务端统一判定
+  const occupied = new Set(occupiedIdsRef.current)
   for (const run of runs) {
     statusById[run.session_id] = { waiting: run.waiting, unread: false, failed: false, queued: run.queued_count }
   }
@@ -231,8 +268,10 @@ export function useSessions(notify: (message: string) => void) {
     statusById[s.id] = { waiting: s.permissions.size > 0, unread: s.unread, failed: s.failed, queued: s.queued }
   }
   return {
-    session: active.current, workspaces, sessionsByWs, runningIds: [...running], statusById,
+    session: active.current, workspaces, sessionsByWs, runningIds: [...running],
+    occupiedIds, statusById,
     offline, model, files, open, addWorkspace, changed, send, submit, answer, update, metadata,
+    restore,
     refreshModel: () => api.model().then(setModel).catch(e => notify(String(e))),
   }
 }

@@ -231,6 +231,9 @@ class ArchCodeApp(App):
             self._session_manager = SessionManager(work_dir)
             self._session = self._session_manager.create()
             self._session.bind(self._conversation)
+            _cmd_manager = getattr(self._agent, "_command_tasks", None)
+            if _cmd_manager is not None:
+                _cmd_manager.bind_session(self._session.id)
             log.info("session created: %s", self._session.id)
             set_session_id(self._session.id)
         self._streaming = False
@@ -387,6 +390,12 @@ class ArchCodeApp(App):
         if hasattr(self._agent, "finish_memory"):
             await self._agent.finish_memory()
         await self._stop_background_work()
+        command_manager = getattr(self._agent, "_command_tasks", None)
+        if command_manager is not None:
+            try:
+                await command_manager.stop_all()
+            except Exception:
+                log.warning("stop background commands failed", exc_info=False)
         worktree = getattr(self._agent, "_worktree_manager", None)
         if worktree is not None:
             await worktree.shutdown_cleanup_task()
@@ -755,24 +764,95 @@ class ArchCodeApp(App):
         else:
             self._show_system("[abort] 当前没有正在执行的任务。")
 
+    def _persist_plan_meta(self) -> None:
+        """把计划流程状态与普通权限偏好写入会话 .meta（TUI 可选持久化）。"""
+        session = self._session
+        if session is None:
+            return
+        try:
+            info = self._agent.plan_info() if hasattr(self._agent, "plan_info") else {}
+            meta = session.meta
+            meta.plan_mode = bool(info.get("active"))
+            meta.plan_id = str(info.get("plan_id") or "")
+            meta.plan_state = str(info.get("state") or "")
+            meta.plan_previous_mode = str(info.get("previous_permission_mode") or "")
+            pref = meta.plan_previous_mode or self.permission_mode_label
+            if pref and pref != PermissionMode.PLAN.value:
+                meta.permission_mode = pref
+            meta.save(session.path.with_suffix(".meta"))
+        except Exception:
+            log.warning("persist plan meta failed", exc_info=True)
+
     def _set_plan_mode(self, on: bool) -> None:
-        """切换 Plan Mode，并在退出时恢复进入前的权限模式。"""
+        """切换 Plan Mode；进入/退出由 Agent 统一管理，退出恢复此前权限。"""
         checker = getattr(self._agent, "_permission_checker", None)
-        if on and self._plan_previous_permission_mode is None and checker is not None:
-            self._plan_previous_permission_mode = checker.mode
-        self._agent.set_plan_mode(on)
+        session_id = self._session.id if self._session is not None else ""
         if on:
+            self._agent.enter_plan(session_id=session_id)
             plan_path = getattr(self._agent, "_plan_path", None)
             label = str(plan_path) if plan_path else "(unknown)"
             self.permission_mode_label = PermissionMode.PLAN.value
-            self._show_system(f"Plan mode ON. 只读工具可用；再次输入 /plan 退出。\n   Plan file: {label}")
+            self._show_system(f"Plan mode ON. 只读调查，批准后才会修改。再次输入 /plan 或 /exit-plan 退出。\n   Plan file: {label}")
         else:
-            if checker is not None and self._plan_previous_permission_mode is not None:
-                checker.mode = self._plan_previous_permission_mode
+            self._agent.exit_plan(status="cancelled")
+            if checker is not None:
                 self.permission_mode_label = checker.mode.value
-            self._plan_previous_permission_mode = None
-            self._show_system("Plan mode OFF. 已恢复正常操作。")
+            self._show_system("Plan mode OFF. 已恢复正常操作，计划文件已保留。")
+        self._persist_plan_meta()
         self._update_status_bar()
+
+    def handle_jobs(self, raw_args: str) -> None:
+        """CommandUI: /jobs [<task_id>|stop <task_id>] — 后台命令列表/输出/停止。"""
+        manager = getattr(self._agent, "_command_tasks", None)
+        if manager is None:
+            self._show_system("后台命令管理未初始化。")
+            return
+        parts = raw_args.strip().split(maxsplit=1)
+        if not parts:
+            rows = manager.list_summaries()
+            if not rows:
+                self._show_system("当前没有后台命令。")
+                return
+            lines = ["后台命令："]
+            for row in rows:
+                status = row["status"]
+                lines.append(f"  {row['id']}  {status:<10} {row['elapsed']:.1f}s  {row['name']}")
+            lines.append("用法：/jobs <task_id> 查看输出 · /jobs stop <task_id> 停止")
+            self._show_system("\n".join(lines))
+            return
+        if parts[0] == "stop":
+            task_id = parts[1].strip() if len(parts) > 1 else ""
+            if not task_id:
+                self._show_system("用法：/jobs stop <task_id>")
+                return
+            try:
+                import asyncio as _asyncio
+                coro = manager.stop(task_id)
+                try:
+                    loop = _asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+                if loop is not None:
+                    loop.create_task(coro)
+                    self._show_system(f"已请求停止后台命令 {task_id}。")
+                else:
+                    _asyncio.run(coro)
+            except KeyError:
+                self._show_error(f"未知任务 ID: {task_id}")
+            return
+        task_id = parts[0]
+        text = manager.format_taskget(task_id, cursor=None, limit=6000)
+        if text is None:
+            self._show_error(f"未知任务 ID: {task_id}")
+        else:
+            self._show_system(text)
+
+    async def exit_plan_mode(self) -> None:
+        """CommandUI: /exit-plan — 退出计划模式并保留计划文件。"""
+        if not getattr(self._agent, "_plan_mode", False):
+            self._show_system("当前不在计划模式。")
+            return
+        self._set_plan_mode(False)
 
     def _set_permission_mode(self, mode: PermissionMode) -> None:
         """切换权限模式（default / accept / bypass）。"""
@@ -784,9 +864,16 @@ class ArchCodeApp(App):
         if mode == PermissionMode.PLAN:
             self._show_system("Plan mode 请使用 /plan 切换。")
             return
+        if getattr(self._agent, "_plan_mode", False):
+            # 计划阶段只更新普通权限偏好，保持严格只读
+            self._agent._plan_previous_mode = mode
+            self._persist_plan_meta()
+            self._show_system(f"已记录退出计划后的权限模式: {mode.value}（计划阶段保持只读）")
+            return
         checker.mode = mode
         # 直接改 reactive —— watch_permission_mode_label 会重渲染
         self.permission_mode_label = mode.value
+        self._persist_plan_meta()
         self._show_system(f"权限模式已切换为: {mode.value}")
 
     async def on_chat_input_submitted(self, event: ChatInput.Submitted) -> None:
@@ -903,8 +990,9 @@ class ArchCodeApp(App):
         set_session_id(session_id)
         self._chat().remove_children()
         for message in self._conversation.history:
-            if message.role == "user" and message.content:
-                self._append_message(Static(f"❯ {message.content}", classes="user-message"))
+            if message.role == "user" and (message.content or message.attachments):
+                labels = "".join("\n附件 · " + row["name"] for row in message.attachments)
+                self._append_message(Static(f"❯ {message.content}{labels}", markup=False, classes="user-message"))
             elif message.role == "assistant" and message.content:
                 self._append_message(Markdown(message.content, classes="assistant-msg"))
         for warning in restored.warnings:

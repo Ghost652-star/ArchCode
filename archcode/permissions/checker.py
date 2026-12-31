@@ -10,6 +10,7 @@ effect="deny" 时，Agent 把 reason 包装进 ToolResult 返回给 LLM，
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -121,7 +122,7 @@ class PermissionChecker:
                 return Decision(effect="deny", reason=f"路径沙箱拦截: {reason}", layer="sandbox")
 
         if self.mode == PermissionMode.PLAN:
-            return self._check_plan_mode(tool_name, category, content)
+            return self._check_plan_mode(tool_name, category, content, args)
 
         # ── Layer 1: 安全命令放行 / 危险命令拒绝 ──────────────────
         if category == "command" and content:
@@ -160,37 +161,67 @@ class PermissionChecker:
     # Plan mode
     # ------------------------------------------------------------------
 
+    # M6 AC-23: strict read-only allowlist. Third-party tools (MCP / skill
+    # tools / unknown extensions) are never allowed just because they declare
+    # category="read".
+    PLAN_READONLY_TOOLS = frozenset({
+        "ReadFile", "Grep", "Glob", "TodoWrite", "AskUserQuestion",
+        "TaskList", "TaskGet", "ToolSearch", "LoadSkill", "SessionSearch",
+        "SubmitPlan",
+    })
+    PLAN_WRITE_TOOLS = frozenset({"WriteFile", "EditFile"})
+    PLAN_READONLY_SUBAGENTS = frozenset({"Explore", "Plan"})
+
     def _check_plan_mode(
-        self, tool_name: str, category: str, content: str
+        self, tool_name: str, category: str, content: str, args: dict[str, Any] | None = None
     ) -> Decision:
-        """Plan 模式专用判定：写 plan 文件放行，其它走默认 ask/hitl 路径。
+        """Plan mode 严格只读判定。
 
-        理由：plan mode 的安全约束主要靠 system prompt 让 LLM 自觉只读，
-        写/命令 类操作仍走 default 模式的 ask 路径（而不是 deny），
-        这样和 default 行为一致，LLM 不会因为被强制 deny 而困惑。
+        只允许：内置只读工具、更新指定计划文件、只读探索子 Agent、
+        提交计划、以及明确授权的 SessionSearch。其余一律拒绝，不提供审批放行。
         """
-        # 写 plan 文件放行（突破 LLM 自觉不写的约束）
-        if tool_name in ("WriteFile", "EditFile") and content:
-            if self._is_plan_file(content):
-                return Decision(effect="allow", reason="Plan mode: 写入 plan 文件", layer="plan_file")
-
-        # 只读工具放行
-        if category == "read":
-            return Decision(effect="allow", reason="Plan mode: 只读放行", layer="plan_read")
-
-        # 写/命令 走默认 ask（让用户确认）—— 不在这里 deny
+        args = args or {}
+        if tool_name in self.PLAN_WRITE_TOOLS:
+            if content and self._is_plan_file(content):
+                return Decision(effect="allow", reason="Plan mode: 写入本次计划文件", layer="plan_file")
+            return Decision(
+                effect="deny",
+                reason="Plan 模式严格只读：只能修改当前指定计划文件",
+                layer="plan_deny",
+            )
+        if tool_name in self.PLAN_READONLY_TOOLS:
+            return Decision(effect="allow", reason="Plan mode: 只读工具放行", layer="plan_read")
+        if tool_name == "Agent":
+            sub = str(args.get("subagent_type") or "")
+            if (
+                sub in self.PLAN_READONLY_SUBAGENTS
+                and not args.get("run_in_background")
+                and not args.get("team_name")
+                and not args.get("isolation")
+            ):
+                return Decision(effect="allow", reason="Plan mode: 只读探索子 Agent", layer="plan_subagent")
+            return Decision(
+                effect="deny",
+                reason="Plan 模式严格只读：仅允许只读探索子 Agent（Explore / Plan），不允许写入型或团队子 Agent",
+                layer="plan_deny",
+            )
         return Decision(
-            effect="ask",
-            reason=f"Plan mode: 工具 '{tool_name}' 需要用户确认",
-            layer="plan_ask",
+            effect="deny",
+            reason=f"Plan 模式严格只读：工具 '{tool_name}' 在计划阶段不可用（仅允许读取、更新计划文件与提交计划）",
+            layer="plan_deny",
         )
 
     def _is_plan_file(self, target_path: str) -> bool:
-        """判断目标路径是否是当前 plan 文件。"""
+        """判断目标路径是否等于本次授权的计划文件（大小写/短路径/链接规范化后）。"""
         if not self.plan_file_path or not target_path:
             return False
         try:
             root = self.sandbox.project_root if self.sandbox else Path.cwd()
-            return (root / Path(target_path).expanduser()).resolve() == (root / self.plan_file_path).resolve()
+            target = Path(target_path).expanduser()
+            if not target.is_absolute():
+                target = root / target
+            left = os.path.normcase(str(target.resolve()))
+            right = os.path.normcase(str(Path(self.plan_file_path).expanduser().resolve()))
+            return left == right
         except (OSError, ValueError, RuntimeError):
             return False

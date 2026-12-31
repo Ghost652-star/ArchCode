@@ -580,7 +580,13 @@ class MemoryManager:
         answers = []
         for message in reversed(conversation.history):
             if message.role == "user" and message.source == "user":
-                goal = goal or message.content
+                raw = message.content or ""
+                # M6 AC-31: 历史消息引用是参考资料，不作为长期记忆提取材料
+                cleaned = re.sub(
+                    r"\n\n\[历史消息引用 \d+ · [^\n]*\][\s\S]*?\[/历史消息引用 \d+\]",
+                    "", raw,
+                ).strip()
+                goal = goal or cleaned
                 break
             if message.source == "summary":
                 break

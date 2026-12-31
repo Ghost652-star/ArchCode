@@ -9,6 +9,7 @@ import type {
   SessionInfo,
   TodoItem,
   UsageTotal,
+  PlanInfo,
 } from './types'
 
 export class ApiError extends Error {
@@ -50,11 +51,22 @@ export const api = {
     jsonFetch<{
       running_session_ids: string[]
       startup_workspace: string | null
+      occupied_session_ids?: string[]
+      execution_states?: Record<string, Record<string, number | boolean>>
       runs: Array<{ session_id: string; run_id: string; waiting: boolean; queued_count: number }>
       workspaces: string[]
       max_concurrent_runs: number
     }>('/api/state'),
 
+  activities: (query: Record<string, string | number | boolean> = {}) =>
+    jsonFetch<{ activities: Array<Record<string, unknown>>; unread: number }>(
+      '/api/activities?' + new URLSearchParams(Object.entries(query).map(([k, v]) => [k, String(v)]))),
+  activitiesUnread: async () => {
+    const r = await jsonFetch<{ activities: Array<{ read_at: number | null }> }>('/api/activities?limit=200')
+    return r.activities.filter(a => a.read_at == null).length
+  },
+  activitiesRead: (body: Record<string, unknown>) =>
+    jsonFetch<{ ok: boolean; changed: number }>('/api/activities/read', { method: 'POST', body: JSON.stringify(body) }),
   registerWorkspace: (path: string) =>
     jsonFetch<{ ok: boolean; workspaces: string[]; work_dir: string }>('/api/workspaces', {
       method: 'POST',
@@ -145,10 +157,10 @@ export const api = {
       parent_session?: string
     }>(`/api/sessions/${sessionId}/view`),
 
-  chat: (sessionId: string, text: string, clientMessageId: string, references?: string[], clips?: unknown[]) =>
-    jsonFetch<{ ok: boolean; session_id: string; run_id: string; duplicate?: boolean; queued?: boolean; position?: number }>('/api/chat', {
+  chat: (sessionId: string, text: string, clientMessageId: string, references?: string[], clips?: unknown[],attachment_ids?:string[],preflight_id?:string,history_refs?:unknown[]) =>
+    jsonFetch<{ ok: boolean; session_id: string; run_id: string; duplicate?: boolean; queued?: boolean; position?: number; command?: string; started?: boolean; message?: string; plan_mode?: boolean; mode?: string; plan?: PlanInfo }>('/api/chat', {
       method: 'POST',
-      body: JSON.stringify({ session_id: sessionId, text, clips, client_message_id: clientMessageId, references: references?.length ? references : undefined }),
+      body: JSON.stringify({ session_id: sessionId, text, clips, attachment_ids,preflight_id, client_message_id: clientMessageId, references: references?.length ? references : undefined, history_refs: history_refs?.length ? history_refs : undefined }),
     }),
 
   abort: (sessionId: string, runId: string) =>
@@ -189,15 +201,46 @@ export const api = {
     }),
 
   permissionMode: (sessionId: string) =>
-    jsonFetch<{ mode: string; plan_mode: boolean }>(
+    jsonFetch<{ mode: string; plan_mode: boolean; preference?: string; plan?: PlanInfo }>(
       `/api/permission-mode${q({ session_id: sessionId })}`,
     ),
 
   setPermissionMode: (sessionId: string, mode: string) =>
-    jsonFetch<{ ok: boolean; mode: string }>('/api/permission-mode', {
+    jsonFetch<{ ok: boolean; mode: string; plan_mode?: boolean; preference?: string }>('/api/permission-mode', {
       method: 'POST',
       body: JSON.stringify({ session_id: sessionId, mode }),
     }),
+
+  planState: (sessionId: string) =>
+    jsonFetch<PlanInfo>(`/api/sessions/${encodeURIComponent(sessionId)}/plan`),
+
+  planDetail: (sessionId: string, planId: string) =>
+    jsonFetch<PlanInfo & { body: string; plan_path?: string }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/plans/${encodeURIComponent(planId)}`),
+
+  planHistory: (sessionId: string) =>
+    jsonFetch<{ plans: PlanInfo[] }>(`/api/sessions/${encodeURIComponent(sessionId)}/plans`),
+
+  planDecision: (sessionId: string, body: { action: 'approve' | 'revise' | 'defer'; plan_id: string; revision?: number; feedback?: string }) =>
+    jsonFetch<{ ok: boolean; action: string; started?: boolean; pending?: boolean; mode?: string; run_id?: string; message?: string; plan?: PlanInfo }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/plan/decision`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      }),
+
+  planResume: (sessionId: string, planId: string) =>
+    jsonFetch<{ ok: boolean; resumed: string; started?: boolean; changed?: boolean; run_id?: string; plan?: PlanInfo }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/plans/${encodeURIComponent(planId)}/resume`, {
+        method: 'POST',
+      }),
+
+  enterPlan: (sessionId: string) =>
+    jsonFetch<{ ok: boolean; message?: string; mode?: string; plan_mode?: boolean; plan?: PlanInfo }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/plan/enter`, { method: 'POST' }),
+
+  exitPlan: (sessionId: string) =>
+    jsonFetch<{ ok: boolean; message?: string; mode?: string; plan_mode?: boolean; plan?: PlanInfo }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/plan/exit`, { method: 'POST' }),
 
   // ── Skills / 子 Agent(按工作区)──
   skills: (workspace: string) =>

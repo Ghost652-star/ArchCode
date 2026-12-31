@@ -36,6 +36,12 @@ class CommandUI(Protocol):
     async def toggle_plan_mode(self, task: str) -> None:
         """Enter or leave Plan Mode, optionally submitting a planning task."""
 
+    async def exit_plan_mode(self) -> None:
+        """Leave Plan Mode while keeping the plan file (compat /exit-plan)."""
+
+    def handle_jobs(self, raw_args: str) -> None:
+        """List, inspect or stop background commands (`/jobs`)."""
+
     async def configure_permission(self, raw_args: str) -> None:
         """Handle the existing permission-mode controls."""
 

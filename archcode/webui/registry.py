@@ -99,6 +99,63 @@ class EventChannel:
                 await self._changed.wait()
 
 
+def _bind_command_manager(rt: SessionRuntime, session_id: str) -> None:
+    """Bind a command manager to its session and forward command events to SSE."""
+    agent = rt.agent
+    manager = getattr(agent, "_command_tasks", None)
+    if manager is None:
+        return
+    try:
+        manager.bind_session(session_id)
+    except Exception:
+        logger.warning("command manager bind failed", exc_info=True)
+    if manager.on_event is not None:
+        return
+
+    def on_event(event: dict) -> None:
+        channel = getattr(rt, "events", None)
+        if channel is not None and not channel.done:
+            try:
+                channel.publish(event)
+            except Exception:
+                pass
+
+    manager.on_event = on_event
+
+
+def _bind_plan_listener(rt: SessionRuntime) -> None:
+    """Persist plan flow changes into session meta and notify the active run."""
+    agent = rt.agent
+    if not hasattr(agent, "plan_info"):
+        return
+
+    def listener(payload: dict) -> None:
+        session = getattr(rt, "session", None)
+        if session is not None:
+            meta = session.meta
+            meta.plan_mode = bool(payload.get("active"))
+            meta.plan_id = str(payload.get("plan_id") or "")
+            meta.plan_state = str(payload.get("state") or "")
+            meta.plan_previous_mode = str(payload.get("previous_permission_mode") or "")
+            try:
+                meta.save(session.path.with_suffix(".meta"))
+            except OSError:
+                pass
+        channel = getattr(rt, "events", None)
+        info = dict(payload)
+        kind = str(info.pop("_event", "") or "plan_mode_changed")
+        rec = info.pop("record", None) or {}
+        event = {k: v for k, v in rec.items() if k != "session_id"}
+        event.update(info)
+        if channel is not None and not channel.done:
+            try:
+                channel.publish({"type": kind, **event})
+            except Exception:
+                pass
+
+    agent._plan_listener = listener
+
+
 @dataclass
 class SessionRuntime:
     """每对话一份的运行实例(含 agent / 对话 / 事件通道 / 逐会话状态)。"""
@@ -129,7 +186,7 @@ class SessionRuntime:
 
     activity: ActivityStore | None = field(default=None, init=False)
     observations: Observations | None = field(default=None, init=False)
-    pending_refs: deque = field(default_factory=deque)
+    uploads: int = 0
 
     def bind_activity(self):
         manager = getattr(self.workspace, "session_manager", None)
@@ -141,7 +198,20 @@ class SessionRuntime:
             self.activity = ActivityStore(manager.sessions_dir, self.session_id)
         except (ValueError, OSError):
             logger.warning("Activity history unavailable for %s", self.session_id)
-            return
+        # M7 AC-35: 启动/恢复时核对缺失的任务终态活动（幂等）
+        hub = getattr(self.workspace, "registry", None) if self.workspace else None
+        hub = getattr(hub, "activity_hub", None) if hub is not None else None
+        if hub is not None:
+            try:
+                store = hub.store_for(self.workspace.work_dir)
+                terminal = {"completed", "failed", "cancelled", "interrupted", "outcome_unknown"}
+                summaries = [
+                    {**t, "ended_at_ms": t.get("ended_at")}
+                    for t in self.activity.tasks() if t.get("status") in terminal
+                ]
+                store.reconcile_tasks(str(self.workspace.work_dir), self.session_id, summaries)
+            except Exception:
+                logger.warning("activity reconcile failed", exc_info=True)
         self.observations = Observations(self)
         self.activity.on_change = self.observations.notify
         tasks = getattr(self.agent, "_task_manager", None)
@@ -153,10 +223,87 @@ class SessionRuntime:
     def running(self) -> bool:
         return self.run_task is not None and not self.run_task.done()
 
+    def execution_state(self) -> dict:
+        """M7 AC-34: 统一会话执行状态。
+
+        各功能判断“能否关闭/迁移/释放”都以这里为准；主循环并发与后台
+        任务数量分开统计；记忆提取单独计数且不产生普通任务完成提醒。
+        """
+        from archcode.command_tasks import ACTIVE_STATES as CMD_ACTIVE
+
+        agent = self.agent
+        stopping = 0
+        uncertain = 0
+
+        # 后台子 Agent（TaskManager）
+        background_agent_count = 0
+        tm = getattr(agent, "_task_manager", None)
+        for bg in (tm.list_tasks() if tm is not None else []):
+            status = str(getattr(bg, "status", "") or "")
+            if status == "running":
+                if getattr(bg, "stopping", False):
+                    stopping += 1
+                else:
+                    background_agent_count += 1
+            elif status == "failed" and getattr(bg, "stopping", False):
+                uncertain += 1
+
+        # 后台命令（CommandTaskManager）
+        background_command_count = 0
+        cm = getattr(agent, "_command_tasks", None)
+        for rec in (cm.list_records() if cm is not None else []):
+            status = str(getattr(rec, "status", "") or "")
+            if status in CMD_ACTIVE:
+                if status == "cancelling":
+                    stopping += 1
+                else:
+                    background_command_count += 1
+            elif status == "outcome_unknown":
+                uncertain += 1
+
+        # 记忆后台提取（不产生普通任务完成提醒，仅占资源）
+        memory_task_count = len(tuple(getattr(agent, "_memory_tasks", ()) or ()))
+        active_upload_count = max(int(self.uploads or 0), 0)
+
+        # 审批与计划
+        channel = self.events
+        pending_approval_count = 0
+        if channel is not None and not channel.done:
+            try:
+                pending_approval_count = len(tuple(channel.permissions.values()))
+            except Exception:
+                pending_approval_count = 0
+        pending_plan_count = (
+            1 if getattr(agent, "_plan_mode", False)
+            and getattr(agent, "_plan_state", "") == "review" else 0
+        )
+
+        queued_message_count = len(self.pending)
+        occupied = bool(
+            self.running
+            or background_agent_count or background_command_count
+            or memory_task_count or active_upload_count
+            or pending_approval_count or pending_plan_count
+            or queued_message_count or stopping or uncertain
+        )
+        return {
+            "main_running": self.running,
+            "background_agent_count": background_agent_count,
+            "background_command_count": background_command_count,
+            "memory_task_count": memory_task_count,
+            "active_upload_count": active_upload_count,
+            "pending_approval_count": pending_approval_count,
+            "pending_plan_count": pending_plan_count,
+            "queued_message_count": queued_message_count,
+            "stopping_count": stopping,
+            "uncertain_task_count": uncertain,
+            "occupied": occupied,
+        }
+
     @property
     def busy(self) -> bool:
-        return (
-            self.running
+        return self.execution_state()["occupied"] or (
+            self.uploads > 0
             or bool(self.pending)
             or bool(getattr(self.agent, "has_background_work", False))
         )
@@ -217,6 +364,9 @@ class WorkspaceRuntime:
         self.protocol = self.providers[0].protocol if self.providers else "anthropic"
         self.session_manager = SessionManager(work_dir)
         self.mcp_manager: MCPManager | None = None
+        # M7 AC-32: 仓库级共享资源（worktree 协调、清理任务、Team 写协调）
+        from archcode.workspace_resources import resources_for
+        self.resources = resources_for(work_dir)
 
     def resolve_provider(self):
         """生效供应商:注册表选中的默认供应商优先,否则配置第一个。"""
@@ -232,6 +382,24 @@ class WorkspaceRuntime:
             self.mcp_manager = MCPManager()
             self.mcp_manager.load_configs(self.config.mcp_servers)
         return await self.mcp_manager.ensure_connected()
+
+    def activity_recorder(self, session_id: str):
+        """M7 AC-35: 当前工作区某会话的活动写终态回调（无注册表时 None）。"""
+        hub = getattr(self.registry, "activity_hub", None) if self.registry else None
+        if hub is None:
+            return None
+        return hub.recorder(self.work_dir, str(self.work_dir), session_id)
+
+    def bind_activity_recorder(self, agent, session_id: str) -> None:
+        recorder = self.activity_recorder(session_id)
+        if recorder is None:
+            return
+        tm = getattr(agent, "_task_manager", None)
+        if tm is not None and getattr(tm, "activity_sink", None) is None:
+            tm.activity_sink = recorder
+        cm = getattr(agent, "_command_tasks", None)
+        if cm is not None and getattr(cm, "activity_sink", None) is None:
+            cm.activity_sink = recorder
 
     async def build_session_runtime(
         self,
@@ -251,8 +419,10 @@ class WorkspaceRuntime:
         provider = self.resolve_provider()
         protocol = provider.protocol if provider is not None else self.protocol
         registry, agent, _executor = build_agent_runtime(
-            self.config, self.work_dir, protocol
+            self.config, self.work_dir, protocol, resources=self.resources
         )
+        # M7 AC-35: 后台任务终态 → 工作区活动存储（主循环结束后依然有效）
+        self.bind_activity_recorder(agent, session_id or (session.id if session is not None else ""))
         if provider is not None and self.providers and provider is not self.providers[0]:
             # build_agent_sync 固定用配置第一个供应商建 client,这里换绑选中的
             agent._client = create_client(provider)
@@ -299,6 +469,25 @@ class WorkspaceRuntime:
                         logger.warning(
                             "unknown persisted permission mode: %s", meta.permission_mode
                         )
+            # M6 AC-23: restore the read-only plan flow without auto-starting any
+            # execution. States approved/executing are never resumed as running.
+            if meta.plan_mode and hasattr(agent, "enter_plan"):
+                state = meta.plan_state if meta.plan_state in ("drafting", "review") else ""
+                if state and meta.plan_id:
+                    from archcode.plans import PlanStore
+                    store = PlanStore(self.work_dir)
+                    if store.load(meta.plan_id) is not None:
+                        if meta.plan_previous_mode:
+                            try:
+                                agent._plan_previous_mode = PermissionMode(meta.plan_previous_mode)
+                            except ValueError:
+                                pass
+                        try:
+                            agent.enter_plan(session_id=sid, plan_id=meta.plan_id, state=state)
+                        except Exception as exc:  # pragma: no cover - defensive restore
+                            logger.warning("plan mode restore skipped: %s", exc)
+        _bind_plan_listener(rt)
+        _bind_command_manager(rt, sid)
         set_session_id(sid)
         logger.info("session runtime built: %s (workspace %s, resumed=%s)", sid, self.work_dir, bool(resume_id))
         return rt
@@ -315,6 +504,9 @@ class RuntimeRegistry:
     """全局管理器:工作区与会话运行实例的登记、查询与并发上限。"""
 
     def __init__(self, max_concurrent_runs: int = 4) -> None:
+        # M7 AC-35: 应用级活动枢纽（持久化优先，SSE 广播）
+        from archcode.activities import ActivityHub
+        self.activity_hub = ActivityHub()
         self.workspaces: dict[str, WorkspaceRuntime] = {}
         self.writes_frozen = False
         self.sessions: dict[str, SessionRuntime] = {}
@@ -399,6 +591,13 @@ class RuntimeRegistry:
     async def shutdown(self) -> None:
         self.writes_frozen = True
         await self.stop_runs()
+        for rt in list(self.sessions.values()):
+            manager = getattr(getattr(rt, "agent", None), "_command_tasks", None)
+            if manager is not None:
+                try:
+                    await manager.stop_all()
+                except Exception:
+                    logger.warning("command shutdown failed", exc_info=False)
         for rt in self.sessions.values():
             if rt.activity:
                 rt.activity.close()

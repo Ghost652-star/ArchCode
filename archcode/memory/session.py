@@ -39,6 +39,8 @@ def _message_to_data(message: Message) -> dict[str, Any]:
         "role": message.role,
         "source": message.source,
         "task_snapshot": message.task_snapshot,
+        "attachments": message.attachments,
+        "vision_summary": message.vision_summary,
         "content": message.content,
         "tool_uses": [
             {
@@ -64,6 +66,7 @@ def _message_from_data(data: dict[str, Any]) -> Message:
     return Message(
         role=str(data.get("role", "user")),
         source=str(data.get("source", "internal")),
+        attachments=data.get("attachments", []), vision_summary=data.get("vision_summary",""),
         task_snapshot=data.get("task_snapshot") or {},
         content=str(data.get("content", "")),
         tool_uses=[
@@ -120,6 +123,7 @@ def _records_from_message(message: Message) -> list[dict[str, Any]]:
     return [
         {
             "type": "user",
+            **({"attachments":message.attachments, "vision_summary":message.vision_summary} if message.attachments else {}),
             "source": message.source,
             "content": message.content,
             "ts": _now_ms(),
@@ -212,6 +216,12 @@ class SessionMeta:
     choice_provider: str = ""
     choice_model: str = ""
     permission_mode: str = ""
+    # M6 AC-23/24: plan flow state (read-only drafting/review ...) restored
+    # without auto-starting execution after a restart.
+    plan_mode: bool = False
+    plan_id: str = ""
+    plan_state: str = ""
+    plan_previous_mode: str = ""
 
     def save(self, path: Path) -> None:
         payload = json.dumps(
@@ -230,6 +240,10 @@ class SessionMeta:
                 "choice_provider": self.choice_provider,
                 "choice_model": self.choice_model,
                 "permission_mode": self.permission_mode,
+                "plan_mode": self.plan_mode,
+                "plan_id": self.plan_id,
+                "plan_state": self.plan_state,
+                "plan_previous_mode": self.plan_previous_mode,
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -261,6 +275,10 @@ class SessionMeta:
                 choice_provider=str(data.get("choice_provider", "")),
                 choice_model=str(data.get("choice_model", "")),
                 permission_mode=str(data.get("permission_mode", "")),
+                plan_mode=bool(data.get("plan_mode", False)),
+                plan_id=str(data.get("plan_id", "")),
+                plan_state=str(data.get("plan_state", "")),
+                plan_previous_mode=str(data.get("plan_previous_mode", "")),
             )
         except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
             return None
@@ -297,8 +315,8 @@ class Session:
             self._append_record(record)
         self._file.flush()
         self.meta.message_count += 1
-        if not self.meta.title and message.role == "user" and message.content:
-            self.meta.title = message.content[:50]
+        if not self.meta.title and message.role == "user" and (message.content or message.attachments):
+            self.meta.title = (message.content or message.attachments[0]["name"])[:50]
         self._touch_meta()
 
     def append_checkpoint(
@@ -489,6 +507,7 @@ class SessionManager:
                         role="user",
                         content=str(record.get("content", "")),
                         source=str(record.get("source", "internal")),
+                        attachments=record.get("attachments", []), vision_summary=record.get("vision_summary",""),
                         created_at=int(record.get("ts", 0)),
                     )
                 )
@@ -570,6 +589,27 @@ class SessionManager:
             return False
         meta.permission_mode = mode
         meta.save(meta_path)
+
+    def set_plan_state(
+        self,
+        session_id: str,
+        *,
+        active: bool,
+        plan_id: str = "",
+        state: str = "",
+        previous_mode: str = "",
+    ) -> bool:
+        """持久化计划流程状态(.meta)；目标不存在返回 False。"""
+        meta_path = self.sessions_dir / f"{session_id}.meta"
+        meta = SessionMeta.load(meta_path)
+        if meta is None:
+            return False
+        meta.plan_mode = bool(active)
+        meta.plan_id = plan_id
+        meta.plan_state = state
+        meta.plan_previous_mode = previous_mode
+        meta.save(meta_path)
+        return True
         return True
 
     def delete(self, session_id: str) -> bool:

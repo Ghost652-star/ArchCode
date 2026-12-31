@@ -47,8 +47,8 @@ class ConversationManager:
     def get_messages(self) -> list[Message]:
         return list(self.history)
 
-    def add_user(self, content: str, *, source: str = "user") -> None:
-        self._append_persisted(Message(role="user", content=content, source=source))
+    def add_user(self, content: str, *, source: str = "user", attachments=None, vision_summary="") -> None:
+        self._append_persisted(Message(role="user", content=content, source=source, attachments=attachments or [], vision_summary=vision_summary))
 
     def add_assistant(
         self,

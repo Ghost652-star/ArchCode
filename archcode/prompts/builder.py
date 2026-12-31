@@ -124,10 +124,10 @@ def build_plan_mode_reminder(
     """
     if iteration > 1 and (iteration - 1) % _PLAN_MODE_FULL_REMINDER_INTERVAL:
         return (
-            "Plan Mode 仍开启。仅可执行只读操作；只能修改计划文件：\n"
+            "Plan Mode 仍开启（严格只读）。仅可执行只读操作；只能修改计划文件：\n"
             f"{plan_path}\n"
-            "不要修改其他项目文件，也不要执行 Bash。"
-            "完整 Plan Mode 工作流见此前提醒。"
+            "不要修改其他项目文件，不要执行 Bash、MCP 或 Skill 工具。"
+            "计划写完后用 SubmitPlan 提交审阅。完整 Plan Mode 工作流见此前提醒。"
         )
 
     work_dir_block = ""
@@ -140,15 +140,16 @@ def build_plan_mode_reminder(
         )
 
     return (
-        "Plan mode 已开启。\n\n"
-        "允许的工具: ReadFile、Glob、Grep(都是只读)。\n"
-        "WriteFile 和 EditFile 只在目标路径等于下面的 plan 文件时才允许,\n"
-        "其他任何写入都会被拒绝。Bash 完全禁用。"
+        "Plan mode 已开启（严格只读）。\n\n"
+        "允许的工具: ReadFile、Glob、Grep、TodoWrite、AskUserQuestion、只读探索子 Agent（Explore/Plan）。\n"
+        "WriteFile 和 EditFile 只允许修改下面的计划文件；其他文件写入、Bash 命令、\n"
+        "MCP 工具、Skill 工具和写入型子 Agent 都会被直接拒绝。"
         f"{work_dir_block}\n"
         "根据用户需求 + 项目当前状态,把方案写到下面的 plan 文件:\n"
         "  - 项目已有代码:可读相关文件理解现状,再设计增量改动\n"
         "  - 全新项目 / 新功能:基于用户描述和任何澄清问答直接设计\n"
         "  - 不确定的细节先问用户,别瞎假设\n"
-        "完成后告诉用户计划已就绪,让他们运行 `/exit-plan`。\n\n"
+        "计划写完后调用 SubmitPlan 工具提交用户审阅（title、summary、steps、acceptance）。\n"
+        "用户会选择批准并实施、提出修改意见或暂不执行；在用户批准前不要修改项目源码。\n\n"
         f"Plan file: {plan_path}"
     )

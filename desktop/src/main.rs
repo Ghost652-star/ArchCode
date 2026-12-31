@@ -104,7 +104,7 @@ fn main() {
                 "remote":{"urls":[format!("{}/*",origin.ascii_serialization())]},"permissions":["allow-desktop"]});
             app.add_capability(permission.to_string().as_str())?;
             app.manage(Desktop{data:data.clone(),origin:url.clone(),close:Mutex::new("exit".into()),busy:AtomicBool::new(false)});
-            let window=WebviewWindowBuilder::new(app,"main",WebviewUrl::External(url))
+            let window=WebviewWindowBuilder::new(app,"main",WebviewUrl::External(url)).disable_drag_drop_handler()
                 .title("ArchCode").inner_size(1320.,850.).min_inner_size(800.,550.)
                 .decorations(false).data_directory(cache)
                 .on_navigation(move |u| u.origin()==origin)

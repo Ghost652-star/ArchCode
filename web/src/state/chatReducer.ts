@@ -38,7 +38,7 @@ export function historyToItems(history: Array<Record<string, unknown>>): Item[] 
       continue
     }
     if (role === 'notice' && content) restored.push({ kind: 'notice', text: content })
-    if (role === 'user' && content) restored.push({ kind: 'user', text: content, ts })
+    if (role === 'user' && (content||Array.isArray(m.attachments))) restored.push({ kind: 'user', attachments:m.attachments as import('../components/Attachments').Attachment[],vision_summary:String(m.vision_summary??''), text: content, ts })
     if (role === 'assistant' && content) {
       const previous = restored[restored.length - 1]
       if (previous?.kind === 'assistant' && !uses.length) {
@@ -80,8 +80,11 @@ function settleReasoning(list: Item[]): void {
 export function appendEvent(list: Item[], event: WireEvent, runStart: number) {
   const last = list[list.length - 1]
   switch (event.type) {
+    case 'vision_started': case 'vision_completed': case 'vision_cache_hit':
+      list.push({kind:'notice',text:event.type==='vision_started'?'正在识别图片…':event.type==='vision_completed'?'图片识别完成':'复用本地识别结果'})
+      break
     case 'user_message':
-      list.push({ kind: 'user', text: String(event.text ?? ''), ts: Number(event.ts) || Date.now() })
+      list.push({ kind: 'user', attachments:event.attachments as import('../components/Attachments').Attachment[],vision_summary:String(event.vision_summary??''), text: String(event.text ?? ''), ts: Number(event.ts) || Date.now() })
       break
     case 'turn_usage':
       if (last?.kind === 'turnEnd') last.tokens = Number(event.total)

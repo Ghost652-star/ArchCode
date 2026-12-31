@@ -189,9 +189,14 @@ def main() -> None:
                 for err in mcp_errors:
                     print(f"[MCP] ✗ {err}", file=sys.stderr)
                 agent = _build_agent_sync(config, work_dir, tool_registry)
+                # 非交互 -p:不允许独立后台命令脱离进程生命周期；禁止模型主动历史检索
+                agent._allow_background_commands = False
+                agent._interactive_agent = False
                 _wire_hooks(config, work_dir, agent)
                 skill_executor = _wire_skills(agent, tool_registry, work_dir)
-                _wire_agents(config, agent, tool_registry, work_dir, skill_executor)
+                from archcode.workspace_resources import resources_for
+                _wire_agents(config, agent, tool_registry, work_dir, skill_executor,
+                             resources=resources_for(work_dir))
                 await _run_prompt(agent, args.p, mcp_manager, work_dir)
 
             asyncio.run(_oneshot())
@@ -214,7 +219,9 @@ def main() -> None:
             agent = _build_agent_sync(config, work_dir, tool_registry)
             _wire_hooks(config, work_dir, agent)
             skill_executor = _wire_skills(agent, tool_registry, work_dir)
-            _wire_agents(config, agent, tool_registry, work_dir, skill_executor)
+            from archcode.workspace_resources import resources_for
+            _wire_agents(config, agent, tool_registry, work_dir, skill_executor,
+                         resources=resources_for(work_dir))
 
             app = ArchCodeApp(
                 agent=agent,

@@ -44,6 +44,7 @@ class AgentToolParams(BaseModel):
     subagent_type: str | None = None    # 留空 → Fork 路径(§5)
     model: str | None = None            # 调用时覆盖定义里的模型(§3.2)
     run_in_background: bool = False     # 同步 vs 异步(§8)
+    retry_of: str = ""                  # M7 AC-44: 显式重试链（前序后台任务 id）
     name: str | None = None             # 实例显示名(TaskList / 通知展示,§8.6)
     isolation: str | None = None        # "worktree" → 独立副本隔离(worktree-design §5)
     team_name: str | None = None        # 非空 = 入队 spawn(队员,恒后台;agent-teams-design §7.1)
@@ -415,11 +416,27 @@ class AgentTool(Tool):
         if use_worktree:
             from archcode.worktree import WorktreeError, build_worktree_notice, generate_worktree_name
 
+            from archcode.logctx import get_session_id
             try:
                 wt_name = (
                     f"team-{p.team_name}+{teammate_name}" if use_team else generate_worktree_name()
                 )
-                wt = await self._worktree_manager.create(wt_name)
+                # AC-33: 自动命名冲突时换名重试；显式命名（team-）直接报错
+                wt = None
+                last_error: Exception | None = None
+                for attempt in range(3):
+                    candidate = wt_name if attempt == 0 else generate_worktree_name()
+                    try:
+                        wt = await self._worktree_manager.create(
+                            candidate, auto=not use_team, user_id=get_session_id() or "")
+                        break
+                    except WorktreeError as exc:
+                        last_error = exc
+                        if use_team or "已存在" not in str(exc):
+                            raise
+                        wt_name = candidate
+                if wt is None:
+                    raise last_error if last_error else WorktreeError("worktree create failed")
             except WorktreeError as e:
                 log.info("sub-agent rejected: worktree create failed: %s", e)
                 return ToolResult(f"Error: 创建 worktree 失败: {e}", is_error=True)
@@ -495,6 +512,17 @@ class AgentTool(Tool):
 
             # 新建子 Agent(§5.1:两模式共用同一构造器,只字段值不同)
             system_prompt = parent._system_prompt if fork_mode else definition.system_prompt
+            plan_child = bool(getattr(parent, "_plan_mode", False))
+            if plan_child:
+                # M6 AC-23: 计划模式下的探索子 Agent 继承严格只读（不能写文件/命令）
+                system_prompt = (system_prompt or "") + (
+                    "\n\n当前处于严格计划模式只读约束：只能读取与搜索，禁止写入文件或执行命令。"
+                )
+                checker.mode = PermissionMode.PLAN
+                checker.plan_file_path = ""
+                child_sandbox = getattr(checker, "sandbox", None)
+                if child_sandbox is not None:
+                    child_sandbox.plan_target = None
             sub_agent = AgentTool._create_agent(
                 parent=parent,
                 client=client,
@@ -505,6 +533,10 @@ class AgentTool(Tool):
                 clone_replacement_state=fork_mode,  # §5.2:fork 克隆父状态保 cache 前缀
                 work_dir=sandbox_root,
             )
+            if plan_child:
+                sub_agent._plan_mode = True
+                sub_agent._plan_path = None
+                sub_agent._plan_state = "drafting"
             sub_agent.is_fork = fork_mode          # 防递归兜底标记(§5.5)
             sub_agent.parent_id = getattr(parent, "parent_id", None)
             runner = SubAgentRunner(sub_agent, conversation, inject_task=not fork_mode)
@@ -531,6 +563,7 @@ class AgentTool(Tool):
                     task="" if fork_mode else task_text,
                     name=display,
                     role=p.subagent_type or "fork",
+                    retry_of=p.retry_of,
                 )
                 bg = self._task_manager.get(task_id)
                 if bg is not None:
@@ -754,7 +787,9 @@ class AgentTool(Tool):
         wt = None
         if self._worktree_manager is not None:
             try:
-                wt = await self._worktree_manager.ensure(f"team-{team_name}+{member.name}")
+                from archcode.logctx import get_session_id
+                wt = await self._worktree_manager.ensure(
+                    f"team-{team_name}+{member.name}", user_id=get_session_id() or "")
             except WorktreeError as e:
                 return ToolResult(f"Error: 唤醒失败(worktree): {e}", is_error=True)
 
