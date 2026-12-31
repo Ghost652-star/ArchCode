@@ -75,6 +75,25 @@ class Document:
 
 
 def commit(path: Path, old: Document | None, data: bytes):
+    from archcode.turns import current, record
+    turn = current.get()
+    uid = None
+    if turn:
+        try:
+            uid = turn.prepare(path, old.raw if old else None, data)
+        except (ValueError, OSError) as exc:
+            message = str(exc)
+            reason = "quota" if "quota" in message else (
+                "limit" if "limit" in message else "unsupported"
+            )
+            record("unprotected", path=turn.label(path), reason=reason)
+    stamp = commit_raw(path, old, data)
+    if uid:
+        record("written", uid=uid)
+    return stamp
+
+
+def commit_raw(path: Path, old: Document | None, data: bytes):
     path.parent.mkdir(parents=True, exist_ok=True)
     stream = tempfile.NamedTemporaryFile(dir=path.parent, prefix=".archcode-", delete=False)
     tmp = Path(stream.name)

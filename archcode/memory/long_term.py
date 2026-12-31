@@ -275,6 +275,8 @@ class MemoryManager:
             return
         if _SECRET.search(snapshot):
             self.status = {"state": "no_change", "error": "sensitive", "skipped": 1}
+            from archcode.operations import diagnostic
+            diagnostic("memory", "skipped", "extract", detail="sensitive")
             return
         started = time.monotonic()
         self.status = report = dict(state="running", at=now(), created=0, updated=0,
@@ -286,6 +288,7 @@ class MemoryManager:
             request.add_user(self._build_extraction_prompt(catalog, snapshot))
             stage = "model"
             text = ""
+            usage = None
             async for event in client.stream(request, system="You extract durable ArchCode memories. Return JSON only."):
                 if isinstance(event, TextDelta):
                     text += event.text
@@ -293,7 +296,11 @@ class MemoryManager:
                         stage = "invalid_proposal"
                         raise ValueError()
                 elif isinstance(event, StreamEnd):
+                    usage = event
                     report.update(input_tokens=event.input_tokens, output_tokens=event.output_tokens)
+            if usage is not None:
+                from archcode.turns import record_client_usage
+                record_client_usage(client, usage, "memory")
             stage = "invalid_json"
             data = json.loads(text)
             operations = data.get("operations") if isinstance(data, dict) else None
@@ -311,6 +318,12 @@ class MemoryManager:
             report.update(state="failed", error=stage)
             logging.getLogger(__name__).warning("Memory extraction failed (%s)", stage)
         finally:
+            from archcode.operations import diagnostic
+            detail = report.get("error") or ""
+            diagnostic("memory", report["state"], "extract", detail=detail,
+                       created=report.get("created", 0), updated=report.get("updated", 0),
+                       skipped=report.get("skipped", 0),
+                       ms=round((time.monotonic() - started) * 1000))
             report.update(elapsed_ms=round((time.monotonic() - started) * 1000))
 
     async def apply_operations(self, operations, *, expected_versions=None, report=None):

@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from archcode.logctx import task_scope, safe_preview
+from archcode.turns import record as turn_record
 
 log = logging.getLogger(__name__)
 
@@ -253,8 +254,11 @@ class TaskManager:
             recorder = ProgressRecorder()
             recorder.bind_task(bg)
             runner.agent._progress_recorder = recorder
+        model = getattr(getattr(runner, "agent", None), "_client", None)
+        model = getattr(model, "model", "") or ""
         if self.activity:
-            self.activity.start(bg, role)
+            self.activity.start(bg, role, model)
+        turn_record("child", child=bg.id, role=role, name=bg.name, model=model)
         token = report.set(bg.update_wait)
         try:
             with task_scope(bg.id):
@@ -270,6 +274,7 @@ class TaskManager:
             bg.result = safe_preview(exc, 500)
             raise
         finally:
+            turn_record("child_end", child=bg.id, status=bg.status)
             report.reset(token)
             bg.snapshot(runner)
             bg.end_time = time.monotonic()
@@ -286,6 +291,9 @@ class TaskManager:
         bg = BackgroundTask(id=task_id, name=name or task_id, agent=agent, task=task)
         self._tasks[task_id] = bg
         log.info("bg task launched: id=%s name=%s", task_id, bg.name)
+        model = getattr(getattr(agent, "agent", agent), "_client", None)
+        model = getattr(model, "model", "") or ""
+        turn_record("child", child=bg.id, role=role, name=bg.name, model=model)
         async_task = asyncio.create_task(self._run_background(task_id))
         self._async_tasks[task_id] = async_task
         bg.cancel = lambda: self.cancel(task_id)
@@ -294,7 +302,7 @@ class TaskManager:
             agent.agent._progress_recorder = recorder
             recorder.bind_task(bg)
         if self.activity:
-            self.activity.start(bg, role)
+            self.activity.start(bg, role, model)
 
         # Cancellation before entering _run_background skips its finally block.
         def before_start_cancelled(done):
@@ -330,6 +338,7 @@ class TaskManager:
                 bg.result = "Task was cancelled" if bg.stopping else safe_preview(f"Error: {exc}", 500)
             finally:
                 bg.end_time = time.monotonic()
+                turn_record("child_end", child=bg.id, status=bg.status)
                 bg.snapshot(bg.agent)
                 if bg.worktree and bg.worktree not in bg.result:
                     bg.result += "\n" + bg.worktree

@@ -1,3 +1,4 @@
+import Operations from './Operations'
 import MemorySettings from './MemorySettings'
 import {desktop,DesktopPanel} from '../Desktop'
 import {HardDrive,Monitor,Activity,Info,BookOpen} from 'lucide-react'
@@ -9,7 +10,7 @@ import { groupHooks, validAddress, mcpEntry, validatePairs, type Transport, type
 import styles from './SettingsPanel.module.css'
 
 type Scope = 'user' | 'project'
-type Section = 'memory' | 'models' | 'mcp' | 'skills' | 'agents' | 'hooks' | 'permissions' | 'appearance' | 'storage' | 'behavior' | 'diagnostics' | 'updates'
+type Section = 'operations' | 'memory' | 'models' | 'mcp' | 'skills' | 'agents' | 'hooks' | 'permissions' | 'appearance' | 'storage' | 'behavior' | 'diagnostics' | 'updates'
 
 const SECTIONS = [
   { id: 'models', label: '模型', icon: Cpu, group: '连接', desc: '配置模型供应商、接口地址和可用模型。' },
@@ -19,6 +20,7 @@ const SECTIONS = [
   { id: 'memory', label: '长期记忆', icon: BookOpen, desc: '管理跨会话保留的知识与偏好。更改将在下一次任务开始时生效。' },
   { id: 'hooks', label: 'Hooks', icon: Workflow, desc: '在指定事件发生时自动执行操作。' },
   { id: 'permissions', label: '权限', icon: ShieldCheck, desc: '选择当前会话执行操作时的确认方式。' },
+  { id:'operations',label:'运行管理',icon:Activity,desc:'模型策略、项目用量、运行事件和存储。' },
   { id: 'appearance', label: '外观', icon: Palette, group: '偏好', desc: '主题与背景可预览后应用，字体与交互即时保存。' },
   {id:'behavior',label:'桌面行为',icon:Monitor,desc:'窗口关闭方式与后台通知'},
   {id:'storage',label:'存储与数据',icon:HardDrive,desc:'各项目独立保存。迁移前请等待任务完成，并选择空目录。'},
@@ -74,7 +76,7 @@ export default function SettingsPanel({
   const [hookEdit, setHookEdit] = useState<number | 'new' | null>(null)
   const [mode, setMode] = useState('default')
   const active = SECTIONS.find(item => item.id === section)!
-  const scoped = ['memory', 'models', 'mcp', 'agents', 'hooks'].includes(section)
+  const scoped = ['operations','memory', 'models', 'mcp', 'agents', 'hooks'].includes(section)
   const dialog = useRef<HTMLDialogElement>(null)
   useEffect(() => {
     const element = dialog.current!
@@ -292,6 +294,7 @@ export default function SettingsPanel({
               <h2>{active.label}</h2>
               <span>{active.desc}</span>
             </div>
+            {section === 'operations' && <Operations key={scope+workspace} {...{workspace,scope,sessionId}}/>}
             {section === 'memory' && <MemorySettings key={scope + workspace} {...{scope, workspace, sessionId, dirty, setSaving}} />}
             {desktop && ["storage","behavior","diagnostics","updates"].includes(section) && <DesktopPanel section={section} workspace={workspace}/>}
             {savedPath && <div className={styles.hint}>已写入 {savedPath}</div>}

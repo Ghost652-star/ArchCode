@@ -1,8 +1,56 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ArrowUpDown, CornerDownLeft, FileText, GitBranch, MessageSquare, PanelLeft, Search, Settings, SquarePen, X } from 'lucide-react'
-import { api } from '../api'
+import { api, jsonFetch } from '../api'
 import type { SessionInfo } from '../types'
 import styles from './CommandPalette.module.css'
+
+async function showOriginal(hit: Match, query: string) {
+  const dialog = document.createElement('dialog')
+  dialog.style.cssText = 'width:min(700px,90vw);max-height:80vh;border:0;border-radius:16px;background:var(--ac-bg-panel);color:inherit;padding:24px'
+  const heading = document.createElement('strong')
+  heading.textContent = (hit.title || '历史消息') + ' · 只读 '
+  const body = document.createElement('pre')
+  body.style.cssText='white-space:pre-wrap;overflow-wrap:anywhere;max-height:60vh;overflow:auto'
+  dialog.append(heading)
+  function button(label:string, action:()=>void){
+    const el=document.createElement('button')
+    el.textContent=label
+    el.style.marginLeft='12px'
+    el.onclick=action
+    dialog.append(el)
+  }
+  let index=0
+  const marks:HTMLElement[]=[]
+  function jump(delta:number){
+    if(!marks.length) return
+    marks[index].style.outline=''
+    index=(index+delta+marks.length)%marks.length
+    marks[index].style.outline='2px solid currentColor'
+    marks[index].scrollIntoView({block:'center'})
+  }
+  button('上一处',()=>jump(-1))
+  button('下一处',()=>jump(1))
+  button('关闭',()=>dialog.close())
+  dialog.append(body)
+  document.body.append(dialog)
+  dialog.onclose=()=>dialog.remove()
+  dialog.showModal()
+  try {
+    const params=new URLSearchParams({workspace:hit.workspace,sid:hit.id,offset:String(hit.offset)})
+    const {text}=await jsonFetch<{text:string}>('/api/sessions/search/message?'+params)
+    const lower=text.toLowerCase()
+    let pos=0, i=0
+    while(query && (i=lower.indexOf(query,pos))>=0 && marks.length<2000){
+      const mark=document.createElement('mark')
+      mark.textContent=text.slice(i,i+query.length)
+      marks.push(mark)
+      body.append(text.slice(pos,i),mark)
+      pos=i+query.length
+    }
+    body.append(text.slice(pos))
+    jump(0)
+  } catch {body.textContent='无法定位历史消息，请重新搜索。'}
+}
 
 interface Props {
   initialQuery: string
@@ -30,10 +78,10 @@ type Result = {
 
 const pages = [
   ['models', '模型'], ['mcp', 'MCP 服务器'], ['skills', 'Skills'], ['agents', '子 Agent'],
-  ['hooks', 'Hooks'], ['permissions', '权限'], ['appearance', '外观'],
+  ['hooks', 'Hooks'], ['permissions', '权限'], ['operations', '运行管理'], ['appearance', '外观'], ['memory', '长期记忆'],
 ]
 const basename = (path: string) => path.split(/[\\/]/).pop() || path
-type Match = { workspace: string; id: string; title: string; excerpt?: string }
+type Match = { workspace: string; id: string; title: string; excerpt?: string; offset?: number; ts?: number }
 
 function useSearch(workspaces: string[], workspace: string, text: string, filesOnly: boolean) {
   const [files, setFiles] = useState<string[]>([])
@@ -49,7 +97,7 @@ function useSearch(workspaces: string[], workspace: string, text: string, filesO
     const controller = new AbortController()
     const { signal } = controller
     const timer = setTimeout(async () => {
-      const queue = filesOnly || text.length < 2 ? [] : [...workspaces]
+      const queue = filesOnly || text.length < 1 ? [] : [...workspaces]
       const fail = () => { if (!signal.aborted) setFailed(true) }
       async function searchSessions() {
         while (queue.length && !signal.aborted) {
@@ -111,11 +159,15 @@ export default function CommandPalette(props: Props) {
       const local = (sessions[ws] ?? []).filter(s => (s.title || '').toLowerCase().includes(text))
       const matches = [...hits.filter(h => h.workspace === ws), ...local]
       for (const item of text ? matches : matches.slice(0, 2)) {
-        const key = JSON.stringify([ws, item.id])
+        const hit = item as Match
+        const key = JSON.stringify([ws, item.id, hit.offset])
         if (seen.has(key)) continue
         seen.add(key)
-        rows.push({ group: '会话', label: item.title || ('excerpt' in item && String(item.excerpt)) || '未命名会话',
-          icon: MessageSquare, hint: basename(ws), run: () => props.onSession(ws, item.id) })
+        rows.push({ group: '会话', label: hit.excerpt || item.title || '未命名会话',
+          icon: MessageSquare, hint: [basename(ws),hit.ts && new Date(hit.ts).toLocaleDateString()].filter(Boolean).join(' · '), run: () => {
+            props.onSession(ws, item.id)
+            if (hit.offset != null) void showOriginal(hit, text)
+          } })
       }
     }
   }

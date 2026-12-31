@@ -185,11 +185,12 @@ class ActivityStore:
                 data[key] = _preview(data[key], 1000)
         self._record("compression", data)
 
-    def start(self, bg, role):
+    def start(self, bg, role, model=""):
         bg.activity = self
         self._live[bg.id] = bg
         self._record("task", dict(id=bg.id, name=_preview(bg.name, 120), role=_preview(role, 120),
                                   task=_preview(bg.task, 500), parent_id=get_task_id(),
+                                  model=_preview(model, 160),
                                   status="running", started_at=_now(), elapsed=0,
                                   activity="", result_preview="", input_tokens=0,
                                   output_tokens=0, tool_calls=0))

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import asyncio
 import logging
 import os
@@ -76,6 +78,24 @@ async def _stop(proc, job):
     await proc.wait()
 
 
+_VERIFY = re.compile(
+    r"(pytest|python(?:3)? -m pytest|uv run pytest|npm run build|npm test|"
+    r"npm --prefix [\w./-]+ run build|cargo test|go test)(?: [\w./=:\-]+)*"
+)
+
+
+def command_name(command: str) -> str:
+    """Recognize common test/build commands from the actually executed command string."""
+    last = re.split(r"&&|;", str(command).strip())[-1].strip()
+    match = _VERIFY.fullmatch(last)
+    if not match:
+        return "Bash"
+    name = match.group(1)
+    if name.startswith("npm --prefix"):
+        return "npm run build"
+    return name
+
+
 class Bash(Tool):
     name = "Bash"
     description = "Execute a shell command and return stdout and stderr."
@@ -119,7 +139,11 @@ class Bash(Tool):
             if done not in ready:
                 await _stop(proc, job)
                 if waiter in ready:
+                    from archcode.turns import record
+                    record("command", name=command_name(params.command), code=None, status="cancelled")
                     return ToolResult("Command cancelled", is_error=True)
+                from archcode.turns import record
+                record("command", name=command_name(params.command), code=None, status="timeout")
                 return ToolResult(f"Error: command timed out after {timeout}s", is_error=True)
             stdout, stderr, code = done.result()
         except asyncio.CancelledError:
@@ -144,6 +168,8 @@ class Bash(Tool):
             if done is not None:
                 await asyncio.gather(done, return_exceptions=True)
 
+        from archcode.turns import record
+        record("command", name=command_name(params.command), code=code, status="exited")
         parts = []
         if stdout:
             parts.append(f"STDOUT:\n{stdout}")

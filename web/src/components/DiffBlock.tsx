@@ -40,7 +40,7 @@ export function extractDiff(output: string): { summary: string; diff: string | n
   return { summary, diff: null }
 }
 
-export default function DiffBlock({ diff, truncated }: { diff: string; truncated?: boolean }) {
+export default function DiffBlock({ diff, truncated, path }: { path?: string; diff: string; truncated?: boolean }) {
   const viewport = useRef<HTMLDivElement>(null)
   const lines = parseDiff(diff)
   const hunks = lines.filter(line => line.type === 'hunk')
@@ -59,12 +59,12 @@ export default function DiffBlock({ diff, truncated }: { diff: string; truncated
         <CopyButton text={diff} label="复制差异" />
       </div>
       <div ref={viewport} className={styles.viewport} tabIndex={0} role="region" aria-label="文件差异">
-        <div className={styles.sheet}>
+        <div data-source={path ? "diff" : undefined} data-path={path} className={styles.sheet}>
           {lines.map((line, i) => (
             <div key={i} className={styles.line} data-type={line.type}>
               <span className={styles.sign} aria-hidden>{line.before}</span>
               <span className={styles.sign} aria-hidden>{line.after}</span>
-              <span className={styles.text}>{line.text}</span>
+              <span data-row={line.after ?? line.before} data-old={line.before} data-new={line.after} className={styles.text}>{line.text}</span>
             </div>
           ))}
         </div>

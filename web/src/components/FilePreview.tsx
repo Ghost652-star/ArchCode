@@ -12,10 +12,14 @@ interface Props {
   path: string
   /** 外部刷新信号(面板刷新钮):每次值变化重读。 */
   refreshSignal: number
+  /** 从历史代码引用定位过来的行范围(1 基)。 */
+  focusLine?: number
+  focusEnd?: number
+  focusSeq?: number
 }
 
 /** 文件预览:.md → Markdown;其余 → Prism 高亮 + 行号;二进制/超限 → 提示(设计 §10.9-1/§12.4)。 */
-export default function FilePreview({ workspace, path, refreshSignal }: Props) {
+export default function FilePreview({ workspace, path, refreshSignal, focusLine, focusEnd, focusSeq }: Props) {
   const [content, setContent] = useState<FileContent | null>(null)
   const [error, setError] = useState('')
 
@@ -72,7 +76,8 @@ export default function FilePreview({ workspace, path, refreshSignal }: Props) {
         </div>
       ) : (
         <div className={styles.codeScroll}>
-          <CodeBlock code={text} language={langFromFilename(name)} lineNumbers />
+          <CodeBlock path={path} code={text} language={langFromFilename(name)} lineNumbers
+            focusLine={focusLine} focusEnd={focusEnd} focusSeq={focusSeq} />
           {lineCount === 0 && <div className={styles.hint}>(空文件)</div>}
         </div>
       )}

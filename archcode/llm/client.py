@@ -269,6 +269,7 @@ class AnthropicClient(LLMClient):
                     output_tokens=usage.output_tokens,
                     cache_read=getattr(usage, "cache_read_input_tokens", 0) or 0,
                     cache_creation=getattr(usage, "cache_creation_input_tokens", 0) or 0,
+                    cache_known=hasattr(usage, "cache_read_input_tokens"),
                 )
         except _anthropic.AuthenticationError as e:
             raise AuthenticationError("模型鉴权失败，请检查 API Key") from None
@@ -415,6 +416,7 @@ class OpenAIClient(LLMClient):
                         output_tokens=getattr(usage, "output_tokens", 0) or 0,
                         cache_read=cache_read,
                         cache_creation=0,
+                        cache_known=details is not None and hasattr(details, "cached_tokens"),
                     )
         except _openai.AuthenticationError as e:
             raise AuthenticationError("模型鉴权失败，请检查 API Key") from None
@@ -546,6 +548,7 @@ class OpenAICompatClient(LLMClient):
                             output_tokens=chunk.usage.completion_tokens or 0,
                             cache_read=cache_read,
                             cache_creation=0,
+                            cache_known=details is not None and hasattr(details, "cached_tokens"),
                         )
                         saw_usage_end = True
                     continue
@@ -605,10 +608,11 @@ class OpenAICompatClient(LLMClient):
                     output_tokens=final_usage.completion_tokens or 0,
                     cache_read=cache_read,
                     cache_creation=0,
+                    cache_known=details is not None and hasattr(details, "cached_tokens"),
                 )
                 saw_usage_end = True
             if not saw_usage_end:
-                yield StreamEnd(stop_reason=stop_reason)
+                yield StreamEnd(stop_reason=stop_reason, cache_known=False)
         except _openai.AuthenticationError as e:
             raise AuthenticationError("模型鉴权失败，请检查 API Key") from None
         except _openai.RateLimitError as e:

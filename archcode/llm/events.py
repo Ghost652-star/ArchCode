@@ -59,6 +59,8 @@ class StreamEnd:
     output_tokens: int = 0
     cache_read: int = 0
     cache_creation: int = 0
+    # False = 供应商未返回缓存字段（统计里应显示未知而非 0）
+    cache_known: bool = True
 
 
 StreamEvent = (

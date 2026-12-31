@@ -47,6 +47,7 @@ def extract_content(tool_name: str, arguments: dict[str, Any]) -> str:
 class Decision:
     effect: DecisionEffect  # allow / deny / ask
     reason: str = ""
+    layer: str = ""  # 诊断用：判定层级/规则来源代码
 
 
 # ---------------------------------------------------------------------------
@@ -110,14 +111,14 @@ class PermissionChecker:
         # ── Layer 0: AskUserQuestion 永远走 HITL 路径 ─────────────
         # AskUserQuestion 是交互工具，无论任何模式都触发弹窗让用户选择
         if tool_name == "AskUserQuestion":
-            return Decision(effect="ask", reason="AskUserQuestion: 需要用户选择")
+            return Decision(effect="ask", reason="AskUserQuestion: 需要用户选择", layer="ask_user")
 
         if tool_name in ("Grep", "Glob"):
             content = content or "."
         if category in ("read", "write") and content and self.sandbox is not None:
             ok, reason = self.sandbox.check(content, read_result=tool_name == "ReadFile")
             if not ok:
-                return Decision(effect="deny", reason=f"路径沙箱拦截: {reason}")
+                return Decision(effect="deny", reason=f"路径沙箱拦截: {reason}", layer="sandbox")
 
         if self.mode == PermissionMode.PLAN:
             return self._check_plan_mode(tool_name, category, content)
@@ -125,13 +126,14 @@ class PermissionChecker:
         # ── Layer 1: 安全命令放行 / 危险命令拒绝 ──────────────────
         if category == "command" and content:
             if is_safe_command(content):
-                return Decision(effect="allow", reason="安全只读命令，自动放行")
+                return Decision(effect="allow", reason="安全只读命令，自动放行", layer="safe_command")
 
             hit, reason = self.detector.detect(content)
             if hit:
                 return Decision(
                     effect="deny",
                     reason=f"危险命令拦截: {reason}",
+                    layer="dangerous",
                 )
 
         # ── Layer 3: 规则引擎（暂未实现，留位） ──────────────────────
@@ -148,10 +150,11 @@ class PermissionChecker:
             return Decision(
                 effect=effect,
                 reason=f"权限模式 {self.mode.value} → {effect}",
+                layer=f"mode_{self.mode.value}",
             )
 
         # ── Layer 5: HITL 人工确认 ────────────────────────────────
-        return Decision(effect="ask", reason="需要用户确认此操作")
+        return Decision(effect="ask", reason="需要用户确认此操作", layer="hitl")
 
     # ------------------------------------------------------------------
     # Plan mode
@@ -169,16 +172,17 @@ class PermissionChecker:
         # 写 plan 文件放行（突破 LLM 自觉不写的约束）
         if tool_name in ("WriteFile", "EditFile") and content:
             if self._is_plan_file(content):
-                return Decision(effect="allow", reason="Plan mode: 写入 plan 文件")
+                return Decision(effect="allow", reason="Plan mode: 写入 plan 文件", layer="plan_file")
 
         # 只读工具放行
         if category == "read":
-            return Decision(effect="allow", reason="Plan mode: 只读放行")
+            return Decision(effect="allow", reason="Plan mode: 只读放行", layer="plan_read")
 
         # 写/命令 走默认 ask（让用户确认）—— 不在这里 deny
         return Decision(
             effect="ask",
             reason=f"Plan mode: 工具 '{tool_name}' 需要用户确认",
+            layer="plan_ask",
         )
 
     def _is_plan_file(self, target_path: str) -> bool:

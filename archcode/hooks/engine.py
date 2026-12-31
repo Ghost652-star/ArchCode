@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from pathlib import Path
 
 from archcode.hooks.conditions import ConditionGroup
@@ -178,6 +179,7 @@ class HookEngine:
                 await self._run_single(hook, ctx)
 
     async def _run_single(self, hook: Hook, ctx: HookContext) -> None:
+        started = time.monotonic()
         try:
             result = await execute_action(hook.action, ctx, self._work_dir)
             if hook.action.type == "prompt" and result.success:
@@ -188,10 +190,16 @@ class HookEngine:
                     output=result.output, success=result.success,
                 )
             )
+            from archcode.operations import diagnostic
+            diagnostic("hook", "observe_ok" if result.success else "observe_failed",
+                       hook.id, ms=round((time.monotonic() - started) * 1000))
             if not result.success:
                 log.warning("Hook '%s' action failed: %s", hook.id, result.output)
         except Exception as e:
             log.warning("Hook '%s' execution error: %s", hook.id, e)
+            from archcode.operations import diagnostic
+            diagnostic("hook", "observe_error", hook.id,
+                       ms=round((time.monotonic() - started) * 1000))
             self._notifications.append(
                 HookNotification(
                     hook_id=hook.id, event=hook.event,
@@ -208,6 +216,7 @@ class HookEngine:
         """
         for hook in self._find_matching(ctx.event_name, ctx):
             hook.mark_executed()
+            started = time.monotonic()
             try:
                 result = await execute_action(hook.action, ctx, self._work_dir)
                 self._notifications.append(
@@ -216,12 +225,21 @@ class HookEngine:
                         output=result.output, success=result.success,
                     )
                 )
+                from archcode.operations import diagnostic
+                state = "reject" if hook.reject else "allow"
+                diagnostic("hook", state, hook.id,
+                           ms=round((time.monotonic() - started) * 1000),
+                           blocked=bool(hook.reject))
                 if hook.reject:
                     return ToolRejectedError(
                         tool=ctx.tool_name, reason=result.output, hook_id=hook.id,
                     )
             except Exception as e:
                 log.warning("Hook '%s' execution error: %s", hook.id, e)
+                from archcode.operations import diagnostic
+                diagnostic("hook", "gate_error", hook.id,
+                           ms=round((time.monotonic() - started) * 1000),
+                           blocked=bool(hook.reject))
                 if hook.reject:
                     return ToolRejectedError(
                         tool=ctx.tool_name, reason=str(e), hook_id=hook.id,

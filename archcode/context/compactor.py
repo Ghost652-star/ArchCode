@@ -53,7 +53,7 @@ from archcode.context.recovery import (
     build_recovery_attachment,
 )
 from archcode.llm.client import LLMError, is_prompt_too_long_error
-from archcode.llm.events import StreamEvent, TextDelta, ToolCallComplete, ToolCallDelta, ToolCallStart
+from archcode.llm.events import StreamEnd, StreamEvent, TextDelta, ToolCallComplete, ToolCallDelta, ToolCallStart
 
 logger = logging.getLogger(__name__)
 
@@ -421,6 +421,7 @@ async def _summarize(
     summary_conv = ConversationManager()
     summary_conv.history = _build_summary_messages(turn_groups)
     emitted = False
+    usage = None
     try:
         llm_output = ""
         system_prompt = SUMMARY_PROMPT
@@ -441,11 +442,16 @@ async def _summarize(
                         # 回调异常不能阻塞摘要
                         pass
             # 防御性:SUMMARY_PROMPT 禁止调工具,但 SDK 仍可能产生 tool_call 事件
+            elif isinstance(event, StreamEnd):
+                usage = event
             elif isinstance(event, (ToolCallStart, ToolCallDelta, ToolCallComplete)):
                 logger.warning(
                     "summary client produced tool call — ignoring",
                 )
                 continue
+        if usage is not None:
+            from archcode.turns import record_client_usage
+            record_client_usage(client, usage, "compact")
         return llm_output
     except LLMError as exc:
         if emitted or not is_prompt_too_long_error(exc) or max_retries < 3:

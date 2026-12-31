@@ -273,6 +273,12 @@ def api_workspace_register(body: dict):
     if not target.exists() or not target.is_dir():
         raise HTTPException(400, f"目录不存在: {path}")
     ws = _registry().workspace(target)
+    # 后台预热搜索索引（不阻塞注册请求；失败不影响服务）
+    import threading
+    from archcode.webui.search_index import warm
+
+    manager = ws.session_manager
+    threading.Thread(target=warm, args=(manager,), daemon=True).start()
     return {"ok": True, "workspaces": _registry().workspace_paths(), "work_dir": str(ws.work_dir)}
 
 
@@ -289,6 +295,7 @@ def _session_rows(workspace_runtime, running_ids: set[str]) -> list[dict]:
                 "id": s.id,
                 "title": s.title,
                 "message_count": s.message_count,
+                "parent_session": s.parent_session,
                 "last_active_ms": s.last_active_ms,
                 "created": str(getattr(s, "created_at", "")),
                 "running": s.id in running_ids,
@@ -404,30 +411,33 @@ async def api_delete_session(session_id: str, workspace: str | None = None):
 
 @app.get("/api/sessions/search")
 def api_sessions_search(workspace: str | None = None, q: str = "", limit: int = 8):
-    """跨会话内容搜索:扫指定工作区的 .jsonl 正文(每文件前 2MB)。"""
+    from archcode.webui.search_index import search
     ws = _workspace_or_error(workspace)
-    needle = q.strip().lower()
-    if len(needle) < 2:
-        return {"results": []}
-    results: list[dict] = []
-    for meta in ws.session_manager.list_sessions():
-        path = ws.session_manager.sessions_dir / f"{meta.id}.jsonl"
-        try:
-            if path.stat().st_size > 8 * 1024 * 1024:
-                continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        idx = text.lower().find(needle)
-        if idx < 0:
-            continue
-        start = max(0, idx - 60)
-        end = min(len(text), idx + len(needle) + 80)
-        excerpt = text[start:end].replace("\n", " ").strip()
-        results.append({"id": meta.id, "title": meta.title, "excerpt": excerpt})
-        if len(results) >= max(1, min(limit, 20)):
-            break
+    results = search(ws.session_manager, q.strip(), max(1, min(limit, 50))) if q.strip() else []
+    for row in results:
+        row["workspace"] = str(ws.work_dir)
     return {"results": results}
+
+
+@app.get("/api/sessions/search/message")
+def search_message(workspace: str, sid: str, offset: int):
+    from archcode.webui.search_index import read_message
+    manager = _workspace_or_error(workspace).session_manager
+    if offset < 0 or not any(m.id == sid for m in manager.list_sessions()):
+        raise HTTPException(404, "会话不存在")
+    text = read_message(manager, sid, offset)
+    if text is not None:
+        return {"text": text}
+    raise HTTPException(404, "消息不存在，请重建索引")
+
+
+@app.post("/api/sessions/search/rebuild")
+def rebuild_search(workspace: str | None = None):
+    if _registry().writes_frozen:
+        raise HTTPException(409, "数据迁移期间无法修改")
+    from archcode.webui.search_index import search
+    search(_workspace_or_error(workspace).session_manager, "", 1, True)
+    return {"ok": True}
 
 
 # ── 端点:对话运行(chat 启动式 + 事件订阅 + 中断)──────────────────────
@@ -462,6 +472,222 @@ def _materialize_session(rt: SessionRuntime) -> None:
             changed = True
         if changed:
             meta.save(rt.session.path.with_suffix(".meta"))
+
+
+def _turn(session_id, tid):
+    from archcode.turns import Turn
+    if not isinstance(tid, str) or len(tid) != 32 or any(c not in "abcdef0123456789" for c in tid):
+        raise HTTPException(404, "轮次无效")
+    rt = _session_or_error(session_id)
+    turn = Turn(rt, tid)
+    if not turn.path.is_file():
+        raise HTTPException(404, "轮次不存在")
+    return rt, turn
+
+
+@app.get("/api/sessions/{session_id}/turns")
+def session_turns(session_id: str):
+    from archcode.turns import Turn
+    folder = Turn(_session_or_error(session_id), "").folder
+    files = sorted(folder.glob("*.jsonl"), key=lambda p: p.stat().st_mtime_ns, reverse=True)
+    return [p.stem for p in files]
+
+
+def _turn_rows(turn):
+    rows = turn.changes()
+    for row in rows:
+        try:
+            turn.check(row)
+        except (ValueError, OSError, RuntimeError):
+            row["conflict"] = True
+        try:
+            stat = turn.diff_stat(row)
+        except Exception:
+            stat = None
+        if stat is not None:
+            row["added"], row["removed"] = stat
+    return rows
+
+
+@app.get("/api/turns/{tid}/report")
+def turn_report(tid: str, session_id: str):
+    _, turn = _turn(session_id, tid)
+    events = turn.events()
+    files = []
+    for row in _turn_rows(turn):
+        files.append({
+            "path": row["path"],
+            "writes": row.get("writes", 0),
+            "conflict": bool(row.get("conflict")),
+            "incomplete": bool(row.get("incomplete")),
+            "created": row.get("before") is None,
+            "added": row.get("added"),
+            "removed": row.get("removed"),
+        })
+    events.append({"kind": "files", "ts": events[-1].get("ts", 0) if events else 0, "files": files})
+    return events
+
+
+def _preview(turn):
+    import hashlib
+    rows = _turn_rows(turn)
+    token = hashlib.sha256(
+        json.dumps([turn.id, str(turn.root), str(turn.folder), rows], sort_keys=True).encode()
+    ).hexdigest()
+    return {"rows": rows, "token": token}
+
+
+@app.get("/api/turns/{tid}/changes")
+@app.post("/api/turns/{tid}/restore/preview")
+def turn_changes(tid: str, session_id: str):
+    return _preview(_turn(session_id, tid)[1])
+
+
+def _invalidate_workspace_reads(workspace) -> None:
+    """恢复磁盘文件后撤销同工作区会话的读取证据，避免用过期版本编辑。"""
+    for item in _registry().sessions.values():
+        if item.workspace is not workspace:
+            continue
+        state = getattr(getattr(item, "agent", None), "_file_state", None)
+        if state is not None:
+            state.reads.clear()
+            state.pending.clear()
+
+
+@app.post("/api/turns/{tid}/restore")
+async def turn_restore(tid: str, session_id: str, body: dict):
+    if _registry().writes_frozen:
+        raise HTTPException(409, "数据迁移期间无法修改")
+    from archcode.turns import Turn
+    rt, turn = _turn(session_id, tid)
+    if any(s.workspace is rt.workspace and s.busy for s in _registry().sessions.values()):
+        raise HTTPException(409, "请等待关联任务结束")
+    preview = _preview(turn)
+    selected = body.get("paths")
+    if (body.get("token") != preview["token"] or not isinstance(selected, list)
+            or not selected or not all(isinstance(x, str) for x in selected)
+            or len(selected) > 500
+            or not set(selected) <= {r["path"] for r in preview["rows"] if not r["conflict"]}):
+        raise HTTPException(409, "预览已失效，请重新检查文件")
+    inverse = Turn(rt, uuid.uuid4().hex)
+    inverse.add("start", restore=tid)
+    failed: list[str] = []
+    restored: list[str] = []
+    try:
+        for row in preview["rows"]:
+            if row["path"] in selected:
+                try:
+                    turn.restore(row, inverse)
+                    restored.append(row["path"])
+                except (OSError, ValueError, RuntimeError):
+                    failed.append(row["path"])
+        inverse.add("end", status="partial" if failed else "finished")
+    except Exception:
+        try:
+            inverse.add("end", status="interrupted")
+        except Exception:
+            pass
+        raise
+    if restored:
+        _invalidate_workspace_reads(rt.workspace)
+        if rt.events is not None and not rt.events.done:
+            rt.events.publish({"type": "file_restored", "paths": restored})
+    return {"inverse": inverse.id, "failed": failed, "restored": restored}
+
+
+@app.post("/api/sessions/{session_id}/branch")
+async def branch_session(session_id: str, body: dict):
+    if _registry().writes_frozen:
+        raise HTTPException(409, "数据迁移期间无法修改")
+    rt = _session_or_error(session_id)
+    manager = rt.workspace.session_manager
+    if not rt.session:
+        raise HTTPException(409, "无法从草稿创建分支")
+    offset = (body or {}).get("offset")
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise HTTPException(400, "分支位置无效")
+    prefix = []
+    target = None
+    with rt.session.path.open("rb") as f:
+        while line := f.readline():
+            start = f.tell() - len(line)
+            if start > offset:
+                break
+            try:
+                row = json.loads(line)
+            except ValueError:
+                break
+            if (start == offset and row.get("type") == "user"
+                    and row.get("source", "user") == "user"):
+                target = row
+                break
+            if row.get("type") != "message_accepted":
+                prefix.append(row)
+    if target is None:
+        raise HTTPException(409, "原消息已变化")
+    child = manager.create()
+    try:
+        count = 0
+        for record in prefix:
+            child._append_record(record)
+            if record.get("type") in ("user", "assistant", "system"):
+                count += 1
+        child.flush()
+        child.meta.parent_session = session_id
+        child.meta.message_count = count
+        child.meta.title = "分支 · " + (rt.session.meta.title or session_id)[:45]
+        child.meta.save(child.path.with_suffix(".meta"))
+    finally:
+        child.close()
+    return {"id": child.id, "text": str(target.get("content") or "")}
+
+
+def _steer_status(rt, item, status):
+    item["status"] = status
+    if rt.events is not None and not rt.events.done:
+        rt.events.publish({"type": "steer_" + status, **item})
+
+
+@app.get("/api/sessions/{session_id}/steer")
+async def steering_status(session_id: str):
+    rt = _session_or_error(session_id)
+    return {"turn": rt.turn_id, "items": list(rt.steering.values())[-50:]}
+
+
+@app.post("/api/sessions/{session_id}/steer")
+async def steer(session_id: str, body: dict):
+    if _registry().writes_frozen:
+        raise HTTPException(409, "数据迁移期间无法修改")
+    rt = _session_or_error(session_id)
+    key = body.get("id")
+    text = body.get("text")
+    if (not isinstance(key, str) or not 0 < len(key) <= 64
+            or not isinstance(text, str) or not 0 < len(text.strip()) <= 32000):
+        raise HTTPException(400, "补充指令无效")
+    if key in rt.steering:
+        return rt.steering[key]
+    if not rt.turn_id or rt.turn_id != body.get("turn"):
+        raise HTTPException(409, "本轮已结束，补充指令未发送")
+    if sum(i["status"] == "pending" for i in rt.steering.values()) >= 10:
+        raise HTTPException(429, "补充队列已满")
+    item = rt.steering[key] = dict(id=key, text=text, turn=rt.turn_id, ts=int(time.time() * 1000))
+    _steer_status(rt, item, "pending")
+    settled = [k for k, v in rt.steering.items() if v["status"] not in ("pending", "undelivered")]
+    for old in settled[:max(0, len(rt.steering) - 200)]:
+        rt.steering.pop(old, None)
+    return item
+
+
+@app.delete("/api/sessions/{session_id}/steer/{key}")
+async def cancel_steer(session_id: str, key: str):
+    if _registry().writes_frozen:
+        raise HTTPException(409, "数据迁移期间无法修改")
+    rt = _session_or_error(session_id)
+    item = rt.steering.get(key)
+    if not item or item["status"] != "pending":
+        raise HTTPException(409, "指令已处理")
+    _steer_status(rt, item, "cancelled")
+    return item
 
 
 async def _run_session_message(rt: SessionRuntime, text: str, references=()) -> None:
@@ -512,6 +738,39 @@ async def _run_session_message(rt: SessionRuntime, text: str, references=()) -> 
                 if rt.observations:
                     for path in references:
                         rt.observations.file(path, "reference")
+                from archcode.turns import Turn, current, record
+                rt.turn_id = uuid.uuid4().hex
+                offset = 0
+                turn = None
+                session = getattr(rt, "session", None)
+                session_path = getattr(session, "path", None)
+                manager = getattr(getattr(rt, "workspace", None), "session_manager", None)
+                if session_path is not None and manager is not None and getattr(manager, "sessions_dir", None) is not None:
+                    try:
+                        if hasattr(session, "flush"):
+                            session.flush()
+                        offset = Path(session_path).stat().st_size
+                        turn = Turn(rt, rt.turn_id)
+                    except (OSError, ValueError, AttributeError):
+                        turn = None
+                        offset = 0
+                binding = current.set(turn)
+                if turn is not None:
+                    record("start", model=cur_model, offset=offset)
+                rt.events.publish({"type": "turn_started", "turn_id": rt.turn_id, "offset": offset})
+
+                def drain(conv):
+                    consumed = False
+                    for item in rt.steering.values():
+                        if item["status"] == "pending" and item["turn"] == rt.turn_id:
+                            conv.add_user(item["text"])
+                            _steer_status(rt, item, "consumed")
+                            rt.events.publish({"type": "user_message", "text": item["text"],
+                                               "ts": int(time.time()*1000), "queued_count": len(rt.pending)})
+                            consumed = True
+                    return consumed
+
+                rt.agent._steering = drain
                 rt.events.publish({
                     "type": "user_message", "text": cur, "ts": int(time.time() * 1000),
                     "queued_count": len(rt.pending),
@@ -536,7 +795,21 @@ async def _run_session_message(rt: SessionRuntime, text: str, references=()) -> 
                                 except Exception:
                                     log.warning("Failed to record activity", exc_info=True)
                             payload = serialize_event(event, rt.events)
+                            payload["turn_id"] = rt.turn_id
                             event_type = payload["type"]
+                            if event_type in ("compact_started", "compact_finished"):
+                                from archcode.operations import diagnostic
+                                diagnostic("compression", event_type, str(payload.get("mode", "")))
+                            elif event_type == "retry":
+                                from archcode.operations import diagnostic
+                                reason = str(payload.get("reason", ""))
+                                state = ("cooldown" if "限流" in reason else
+                                         "queue" if "等待模型请求" in reason else
+                                         "retry" if "重试" in reason else "notice")
+                                diagnostic("model", state, "", wait=payload.get("wait", 0))
+                            elif event_type == "permission_resolved":
+                                from archcode.operations import diagnostic
+                                diagnostic("approval", "resolved", str(payload.get("tool_name", "")))
                             if event_type == "error":
                                 turn_failed = True
                             if event_type == "text":
@@ -570,6 +843,7 @@ async def _run_session_message(rt: SessionRuntime, text: str, references=()) -> 
                         )
                         rt.events.publish({"type": "turn_usage", **turn_usage, "total": total})
                 except Exception as e:
+                    turn_failed = True
                     rt.events.publish({"type": "error", "message": str(e)})
                     if rt.pending:
                         dropped = len(rt.pending)
@@ -578,6 +852,19 @@ async def _run_session_message(rt: SessionRuntime, text: str, references=()) -> 
                             {"type": "notice", "text": f"本轮出错，队列剩余 {dropped} 条已放弃"}
                         )
                     break
+                finally:
+                    abort_event = getattr(rt.agent, "_abort_event", None)
+                    aborted = bool(abort_event and abort_event.is_set())
+                    status = "cancelled" if aborted else ("failed" if turn_failed else "finished")
+                    if turn is not None:
+                        record("end", status=status, aborted=aborted)
+                    current.reset(binding)
+                    rt.agent._steering = None
+                    for item in rt.steering.values():
+                        if item["status"] == "pending":
+                            _steer_status(rt, item, "undelivered")
+                    rt.events.publish({"type": "turn_completed", "turn_id": rt.turn_id, "status": status})
+                    rt.turn_id = ""
                 if turn_failed:
                     if rt.pending:
                         rt.events.publish({
@@ -636,6 +923,35 @@ async def api_chat(body: dict):
         return {**rt.accepted_messages[message_id], "duplicate": True, "session_id": rt.session_id}
     if getattr(rt.agent._client, "_client", True) is None:
         raise HTTPException(422,"未配置 API Key，请在设置 → 模型中编辑当前供应商并保存")
+    clips = body.get("clips", [])
+    if not isinstance(clips, list) or len(clips) > 10:
+        raise HTTPException(400, "最多引用 10 段代码")
+    length = 0
+    for clip in clips:
+        if not isinstance(clip, dict):
+            raise HTTPException(400, "引用无效")
+        path, content = clip.get("path"), clip.get("content")
+        start, end = clip.get("startLine"), clip.get("endLine")
+        source = clip.get("source")
+        if (not isinstance(path, str) or len(path) > 1024 or any(c in path for c in "\r\n:")
+                or path.startswith(("/", "\\")) or ".." in path.replace("\\", "/").split("/")
+                or not isinstance(content, str) or not content or "\x00" in content
+                or not isinstance(start, int) or isinstance(start, bool)
+                or not isinstance(end, int) or isinstance(end, bool) or not 1 <= start <= end
+                or end - start > 10000
+                or source not in ("file", "diff", "assistant")
+                or clip.get("side") not in ("old", "new", "")
+                or (source in ("file", "diff") and not path)
+                or (source == "assistant" and (path or clip.get("side")))):
+            raise HTTPException(400, "引用无效")
+        length += len(content)
+        if length > 32000:
+            raise HTTPException(400, "引用总长度超过 32000 字符")
+        import hashlib
+        version = hashlib.sha256(content.encode()).hexdigest()[:12]
+        label = path or "助手代码"
+        side = {"old": "旧版", "new": "新版", "": ""}[clip["side"]]
+        text += f"\n\n引用 {label}:{start}-{end} {side} · {version}\n```\n{content}\n```"
     refs = body.get("references", [])
     if not isinstance(refs, list) or len(refs) > 256:
         raise HTTPException(400, "引用文件列表无效或超过 256 项")
@@ -851,6 +1167,7 @@ async def api_session_view(session_id: str):
         "active_tool_ids": list(channel.active_tool_ids) if channel and not replay else [],
         "permissions": list(channel.permissions.values()) if channel else [],
         "queued_count": len(rt.pending),
+        "parent_session": (getattr(getattr(rt.session, "meta", None), "parent_session", "") or ""),
     }
 
 
@@ -969,6 +1286,189 @@ def api_context(session_id: str):
     }
 
 
+@app.get("/api/diagnostics/events")
+def operation_events(session_id: str):
+    from archcode.operations import recent
+    _session_or_error(session_id)
+    return [row for row in list(recent) if row["session"] == session_id]
+
+
+def _workspace_busy(ws) -> bool:
+    return any(s.workspace is ws and s.busy for s in _registry().sessions.values())
+
+
+def _dir_usage(path: Path) -> dict:
+    if not path.exists() and not path.is_symlink():
+        return {"bytes": 0, "files": 0}
+    if path.is_file():
+        try:
+            if path.is_symlink():
+                return {"bytes": 0, "files": 0}
+            return {"bytes": path.stat().st_size, "files": 1}
+        except OSError:
+            return {"bytes": 0, "files": 0}
+    size = files = 0
+    try:
+        for item in path.rglob("*"):
+            try:
+                if item.is_file() and not item.is_symlink():
+                    size += item.stat().st_size
+                    files += 1
+            except OSError:
+                continue
+    except OSError:
+        pass
+    return {"bytes": size, "files": files}
+
+
+def _storage_sizes(ws) -> dict:
+    from archcode.paths import application_data_dir
+    root = ws.session_manager.sessions_dir.parent
+    mapping = {
+        "sessions": root / "sessions",
+        "checkpoints": root / "checkpoints",
+        "search_index": root / "search.sqlite3",
+        "usage": root / "usage.sqlite3",
+        "tool_results": root / "session" / "tool-results",
+        "diagnostics": root / "diagnostics.jsonl",
+        "memory": root / "memory",
+        "plans": root / "plans",
+        "teams": root / "teams",
+        "worktrees": root / "worktrees",
+        "debug_log": root / "debug.log",
+        "appearance": application_data_dir() / "appearance" / "wallpapers",
+    }
+    return {key: _dir_usage(path) for key, path in mapping.items()}
+
+
+@app.get("/api/operations")
+def operations(workspace: str, since: float = 0, until: float = 1e12, scope: str = "project"):
+    from archcode.operations import DEFAULTS, stats, settings
+    ws = _registered_workspace(workspace)
+    root = ws.session_manager.sessions_dir.parent
+    if scope not in ("project", "user"):
+        raise HTTPException(400, "范围无效")
+    scope_root = _scope_path(scope, ws.work_dir).parent
+    merged = {**DEFAULTS, **settings(scope_root)}
+    return {"usage": stats(root, since, until), "sizes": _storage_sizes(ws),
+            "settings": merged, "scope": scope,
+            "providers": [{"name": p.name, "model": p.model, "protocol": p.protocol} for p in ws.providers]}
+
+
+@app.put("/api/operations")
+async def save_operations(workspace: str, body: dict, scope: str = "project"):
+    if _registry().writes_frozen:
+        raise HTTPException(409, "数据迁移期间无法修改")
+    import math
+    from archcode.operations import DEFAULTS, settings
+    ws = _registered_workspace(workspace)
+    if scope not in ("project", "user"):
+        raise HTTPException(400, "范围无效")
+    root = _scope_path(scope, ws.work_dir).parent
+    current = {**DEFAULTS, **settings(root)}
+    names = {p.name for p in ws.providers}
+    roles = body.get("roles", current.get("roles", {}))
+    prices = body.get("prices", current.get("prices", {}))
+    presets = body.get("presets", current.get("presets", {}))
+    if not isinstance(roles, dict) or not isinstance(prices, dict) or not isinstance(presets, dict):
+        raise HTTPException(400, "格式无效")
+    if len(roles) > 64 or len(prices) > 200 or len(presets) > 20:
+        raise HTTPException(400, "配置项过多")
+    for role, alias in roles.items():
+        if not isinstance(role, str) or not 0 < len(role) <= 80 or not isinstance(alias, str)                 or (alias and alias not in names):
+            raise HTTPException(400, "模型配置无效")
+    for name, preset in presets.items():
+        if (not isinstance(name, str) or not 0 < len(name) <= 60 or not isinstance(preset, dict)
+                or len(preset) > 64 or not all(
+                    isinstance(k, str) and isinstance(v, str) and (not v or v in names)
+                    for k, v in preset.items())):
+            raise HTTPException(400, "预设无效")
+    for price in prices.values():
+        if (not isinstance(price, list) or len(price) != 5 or price[0] not in ("CNY", "USD")
+                or not all(isinstance(x, (int, float)) and not isinstance(x, bool)
+                           and math.isfinite(x) and x >= 0 for x in price[1:])):
+            raise HTTPException(400, "请填写四个非负单价")
+    data = dict(roles=roles, prices=prices, presets=presets,
+                checkpoint_days=body.get("checkpoint_days", current.get("checkpoint_days", 30)),
+                checkpoint_gib=body.get("checkpoint_gib", current.get("checkpoint_gib", 1.0)),
+                usage_days=body.get("usage_days", current.get("usage_days", 365)),
+                diagnostics=body.get("diagnostics", current.get("diagnostics", False)))
+    if (not isinstance(data["checkpoint_days"], int) or isinstance(data["checkpoint_days"], bool)
+            or not 1 <= data["checkpoint_days"] <= 3650
+            or not isinstance(data["checkpoint_gib"], (int, float)) or isinstance(data["checkpoint_gib"], bool)
+            or not 0.05 <= data["checkpoint_gib"] <= 1024
+            or not isinstance(data["usage_days"], int) or isinstance(data["usage_days"], bool)
+            or not 1 <= data["usage_days"] <= 3650
+            or not isinstance(data["diagnostics"], bool)):
+        raise HTTPException(400, "保留策略无效")
+    root.mkdir(parents=True, exist_ok=True)
+    tmp = root / (uuid.uuid4().hex + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf8")
+    tmp.replace(root / "operations.json")
+    return {"ok": True}
+
+
+@app.delete("/api/operations/usage")
+async def clean_usage(workspace: str, before: float):
+    if _registry().writes_frozen:
+        raise HTTPException(409, "数据迁移期间无法修改")
+    from archcode.operations import cleanup_usage
+    root = _registered_workspace(workspace).session_manager.sessions_dir.parent
+    return {"ok": True, "removed": cleanup_usage(root, before)}
+
+
+@app.post("/api/operations/checkpoints/clean")
+async def clean_checkpoints(workspace: str, body: dict | None = None):
+    if _registry().writes_frozen:
+        raise HTTPException(409, "数据迁移期间无法修改")
+    ws = _registered_workspace(workspace)
+    if _workspace_busy(ws):
+        raise HTTPException(409, "请等待关联任务结束")
+    from archcode.turns import prune
+    root = ws.session_manager.sessions_dir.parent
+    clear = bool((body or {}).get("clear"))
+    return {"ok": True, **prune(root, clear=clear)}
+
+
+@app.delete("/api/operations/tool-results")
+async def clean_tool_results(workspace: str):
+    if _registry().writes_frozen:
+        raise HTTPException(409, "数据迁移期间无法修改")
+    ws = _registered_workspace(workspace)
+    if _workspace_busy(ws):
+        raise HTTPException(409, "请等待关联任务结束")
+    root = ws.session_manager.sessions_dir.parent / "session" / "tool-results"
+    removed = freed = failed = 0
+    if root.is_dir():
+        for item in sorted(root.rglob("*"), reverse=True):
+            try:
+                if item.is_symlink():
+                    continue
+                if item.is_file():
+                    size = item.stat().st_size
+                    item.unlink()
+                    removed += 1
+                    freed += size
+                elif item.is_dir():
+                    try:
+                        item.rmdir()
+                    except OSError:
+                        pass
+            except OSError:
+                failed += 1
+    return {"ok": failed == 0, "removed": removed, "freed": freed, "failed": failed}
+
+
+@app.delete("/api/operations/diagnostics")
+async def clean_diagnostics(workspace: str):
+    if _registry().writes_frozen:
+        raise HTTPException(409, "数据迁移期间无法修改")
+    from archcode.operations import clear_diagnostics
+    ws = _registered_workspace(workspace)
+    ok = clear_diagnostics(ws.session_manager.sessions_dir.parent)
+    return {"ok": ok}
+
+
 @app.get("/api/usage")
 def api_usage(session_id: str):
     """会话累计 LLM 用量(.meta 索引持久化,resume 后可恢复)。"""
@@ -1049,6 +1549,10 @@ def api_tasks(session_id: str):
                 "tool_calls": bg.progress.tool_call_count,
                 "activity": bg.progress.last_activity,
                 "result_preview": (bg.result or "")[:200],
+                "phase": getattr(bg, "phase", ""),
+                "retries": getattr(bg, "retries", 0),
+                "waited": round(getattr(bg, "waited", 0), 2),
+                "worktree": getattr(bg, "worktree", ""),
             }
         )
     return {"tasks": tasks}

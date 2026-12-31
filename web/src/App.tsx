@@ -283,6 +283,8 @@ export default function App() {
               } catch (e) { notify(String(e)) }
             }}><FolderOpen size={17} />打开工作区</button> : <Composer
               running={running}
+              clips={session?.clips ?? []}
+              changeClips={clips=>{if(session){session.clips=clips;chat.update()}}}
               key={session?.key}
               disabled={!session || session.loading}
               draft={session?.draft ?? ''}
@@ -346,6 +348,9 @@ export default function App() {
             data-docked={docked || undefined} data-drawer={overlay || undefined}>
             <Suspense fallback={<div className={styles.loading}>正在读取会话…</div>}>
               <SessionOverview key={session.key + '-' + overviewKey} initialPage={overview ?? 'summary'}
+                onBranch={(id,text)=>{closeDrawers();void chat.open(openWs,id,false,text)}}
+                parentSession={session.parentSession}
+                onParent={()=>{if(session.parentSession){closeDrawers();void chat.open(openWs,session.parentSession)}}}
                 sessionId={session.id} workspace={openWs} items={items} todos={session.todos}
                 refreshVersion={chat.files[openWs]} context={session.context} usage={session.usage}
                 activity={activity} pinned={docked} canPin={!overlay} onPin={pinOverview} onClose={dismissOverview}

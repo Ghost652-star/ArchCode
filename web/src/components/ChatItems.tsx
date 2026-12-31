@@ -1,4 +1,5 @@
-import { Activity, Check, ChevronDown, Plug, Bot, FilePenLine, FileText, ListChecks, Search, Terminal, Wrench } from 'lucide-react'
+import {toolIcon, toolSummary as summarizeTool, toolTitle, isMcpTool, TOOL_VERBS} from './toolPresentation'
+import { Activity, Check, ChevronDown, Plug } from 'lucide-react'
 import { createContext, memo, useContext, useLayoutEffect, useEffect, useMemo, useRef, useState } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -49,7 +50,7 @@ function fmtElapsed(ms: number): string {
 
 interface FileActions {
   workspace: string
-  onOpenFile: (path: string) => void
+  onOpenFile: (path: string, line?: number, end?: number) => void
 }
 
 const FileContext = createContext<FileActions | null>(null)
@@ -69,7 +70,7 @@ export function ChatItems({ items, runStart, running = false, workspace, onOpenF
   FileActions & { items: Item[]; runStart?: number; running?: boolean }) {
   const opener = useRef(onOpenFile)
   useLayoutEffect(() => { opener.current = onOpenFile }, [onOpenFile])
-  const files = useMemo(() => ({ workspace, onOpenFile: (path: string) => opener.current(path) }), [workspace])
+  const files = useMemo(() => ({ workspace, onOpenFile: (path: string, line?: number, end?: number) => opener.current(path, line, end) }), [workspace])
   const blocks = groupTurns(items, running)
   const previous = useRef({ items, length: blocks.length })
   useEffect(() => { previous.current = { items, length: blocks.length } })
@@ -269,13 +270,14 @@ function TurnBlock({
 }
 
 function ItemView({ item }: { item: Item }) {
+  const files = useContext(FileContext)
   switch (item.kind) {
     case 'user':
       return (
         <div className={styles.userRow}>
           <div className={styles.userLine}>
             <CopyButton text={item.text} className={styles.userCopy} />
-            <div className={styles.bubble}>{renderUserText(item.text)}</div>
+            <div className={styles.bubble}>{renderUserText(item.text, files?.onOpenFile)}</div>
           </div>
           {item.ts ? <div className={styles.userTime}>{fmtTime(item.ts)}</div> : null}
         </div>
@@ -470,45 +472,46 @@ function CompactCard({ item }: { item: Extract<Item, { kind: 'compact' }> }) {
   )
 }
 
-/** 用户消息里的 @文件引用渲染成 chip(纯展示,消息内容不变)。 */
-function renderUserText(text: string) {
-  const parts = text.split(/(@[\w\-./\\]+)/g)
-  if (parts.length === 1) return text
-  return parts.map((part, i) =>
+/** 解析历史引用头 `path:12-20 旧版 · hash`；助手代码块与 diff 旧版不定位到当前文件。 */
+function parseClipHead(head: string): { path: string; line: number; end: number } | null {
+  const match = /^(.+?):(\d+)-(\d+)(?: (旧版|新版))? +· [0-9a-f]+$/.exec(head)
+  if (!match || match[1] === '助手代码' || match[4] === '旧版') return null
+  const line = Number(match[2])
+  const end = Number(match[3])
+  return line >= 1 && end >= line ? { path: match[1], line, end } : null
+}
+
+/** 用户消息里的 @文件引用与代码引用块渲染成 chip/折叠原文(纯展示,消息内容不变)。 */
+function renderUserText(text: string, onOpenFile?: (path: string, line?: number, end?: number) => void) {
+  const blocks: Array<{ head: string; body: string }> = []
+  const plain = text.replace(/\n\n引用 ([^\n]+)\n```\n([\s\S]*?)\n```/g, (_m, head, body) => {
+    blocks.push({ head, body })
+    return `\u0000${blocks.length - 1}\u0000`
+  })
+  const renderPlain = (value: string) => value.split(/(@[\w\-./\\]+)/g).map((part, i) =>
     part.startsWith('@') && part.length > 1 ? (
-      <span key={i} className={styles.atChip}>
-        {part}
-      </span>
+      <span key={i} className={styles.atChip}>{part}</span>
     ) : (
       <span key={i}>{part}</span>
     ),
   )
+  if (!blocks.length) return renderPlain(text)
+  const pieces = plain.split(/\u0000(\d+)\u0000/g)
+  return <>{pieces.map((piece, i) => i % 2 === 0
+    ? <span key={i}>{renderPlain(piece)}</span>
+    : (() => {
+        const block = blocks[Number(piece)]
+        const target = parseClipHead(block.head)
+        return <details key={i} className="userClip" open={false}>
+          <summary>{block.head}</summary>
+          {target && onOpenFile && <button type="button" className="userClipGo"
+            onClick={() => onOpenFile(target.path, target.line, target.end)}>定位原文件 {target.path}:{target.line}-{target.end}</button>}
+          <pre>{block.body}</pre>
+        </details>
+      })())}</>
 }
 
 /** 工具动词映射:过程行用动作词而非英文工具名(观感对齐参考形态)。 */
-const TOOL_VERBS: Record<string, string> = {
-  Bash: '终端',
-  ReadFile: '读取',
-  WriteFile: '写入',
-  EditFile: '编辑',
-  Grep: '搜索',
-  Glob: '查找',
-  Agent: '子代理',
-  TodoWrite: '任务清单',
-  LoadSkill: '技能',
-  TaskList: '任务',
-  TaskGet: '任务',
-}
-
-/** 工具行行首小图标(按类别:读/搜=放大镜,写/编=铅笔,Bash=终端,Agent=机器人)。 */
-function toolIcon(name: string) {
-  const Icon = ({
-    ReadFile: FileText, Grep: Search, Glob: Search, EditFile: FilePenLine, WriteFile: FilePenLine,
-    Agent: Bot, Bash: Terminal, TodoWrite: ListChecks, TaskList: ListChecks, TaskGet: ListChecks,
-  } as Record<string, typeof Wrench>)[name] ?? Wrench
-  return <Icon size={15} aria-hidden />
-}
-
 /** 文件路径双色:文件名亮,目录弱(对齐参考形态)。 */
 function filePathParts(raw: string): { dir: string; base: string } {
   const norm = raw.replaceAll('\\', '/')
@@ -530,45 +533,9 @@ function toolDiffStat(item: Extract<Item, { kind: 'tool' }>): { added: number; r
   return { added, removed }
 }
 
-/** 按工具定制的折叠摘要(bash 显示命令,文件类显示路径,搜索类显示 pattern)。 */
+/** 按工具定制的折叠摘要(规则表在 toolPresentation,聊天与其他入口共用)。 */
 function toolSummary(item: Extract<Item, { kind: 'tool' }>): string {
-  const a = item.args
-  const s = (v: unknown) => (typeof v === 'string' ? v : JSON.stringify(v) ?? '')
-  switch (item.toolName) {
-    case 'Bash':
-      return s(a.command)
-    case 'ReadFile':
-      return s(a.file_path) + (a.offset != null ? ` (offset ${s(a.offset)})` : '')
-    case 'WriteFile':
-    case 'EditFile':
-      return s(a.file_path)
-    case 'Grep':
-    case 'Glob': {
-      const query = s(a.pattern) + (a.path ? ' · ' + s(a.path) : '')
-      if (!item.output || item.isError || item.running) return query
-      if (['No matches found.', 'No files matched the pattern.'].includes(item.output)) return query + ' · 无匹配'
-      if (item.output.startsWith('<persisted-output>')) return query + ' · 已保存完整结果'
-      const count = item.output.trimEnd().split('\n').length
-      return query + ' · ' + count + (item.toolName === 'Grep' ? ' 行结果' : ' 个文件')
-    }
-    case 'Agent':
-      return s(a.name) || s(a.description) || 'subagent'
-    case 'TodoWrite': {
-      const todos = Array.isArray(a.todos) ? a.todos : []
-      if (todos.length) {
-        const active = todos.find(t => t?.status === 'in_progress')
-        return [todos.filter(t => t?.status === 'completed').length + '/' + todos.length + ' 完成',
-          active?.content].filter(Boolean).join(' · ')
-      }
-      return `${todos.length} 项`
-    }
-    default: {
-      const summary = Object.entries(a)
-        .map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`)
-        .join('  ')
-      return summary
-    }
-  }
+  return summarizeTool(item.toolName, item.args, item.output, { isError: item.isError, running: item.running })
 }
 
 function readRange(item: Extract<Item, { kind: 'tool' }>) {
@@ -592,7 +559,7 @@ function ToolCallRow({ item, pin }: {
   const expanded = choice ?? item.isError
   const launched = !item.isError && ['Agent', 'LoadSkill'].includes(item.toolName)
     && /Task ID:\s*[a-f0-9]{8}/i.test(item.output ?? '')
-  const summary = item.toolName.startsWith('mcp_') ? '' : toolSummary(item)
+  const summary = isMcpTool(item.toolName) ? '' : toolSummary(item)
   // 文件修改类工具:output 自带统一 diff 段,展开时用 DiffBlock 渲染
   const showDiff = item.toolName === 'EditFile' || item.toolName === 'WriteFile'
   const { summary: outputHead, diff } = showDiff
@@ -610,7 +577,7 @@ function ToolCallRow({ item, pin }: {
   const command = item.toolName === 'Bash' && typeof item.args.command === 'string' ? item.args.command : null
   const files = useContext(FileContext)
   const relative = pathArg && files ? relativeFilePath(pathArg, files.workspace) : null
-  const mcp = item.toolName.startsWith('mcp_')
+  const mcp = isMcpTool(item.toolName)
   const verb = mcp ? 'MCP' : TOOL_VERBS[item.toolName] ?? item.toolName
   return (
     <div className={styles.toolRoot} data-active={item.running || undefined}>

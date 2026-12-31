@@ -5,7 +5,12 @@ interface FileSpan {
   path: string
 }
 
+export interface Clip {
+  source:string; path:string; startLine:number; endLine:number; side:string; content:string
+}
+
 export interface PendingMessage {
+  clips?: Clip[]
   references: string[]
   spans: FileSpan[]
   text: string
@@ -15,6 +20,8 @@ export interface PendingMessage {
 export class SessionState {
   // 草稿落盘时仅替换 id，保留对象、组件 key 和全部异步回调的归属。
   readonly key = crypto.randomUUID()
+  parentSession = ''
+  clips: Clip[] = []
   items: Item[] = []
   runId: string | null = null
   lastSeq = -1
@@ -61,11 +68,12 @@ export class SessionState {
         (!start || /\s/.test(text[start - 1])) &&
         (end === text.length || /[\s，。！？、；：]/.test(text[end]))
     }) : []
-    return { text, clientId: crypto.randomUUID(), spans, references: [...new Set(spans.map(span => span.path))] }
+    return { text, clips:this.clips, clientId: crypto.randomUUID(), spans, references: [...new Set(spans.map(span => span.path))] }
   }
 
   editRetry() {
     if (!this.retry) return
+    this.clips = this.retry.clips ?? []
     const prefix = this.retry.text + (this.draft ? '\n' : '')
     this.spans = [...this.retry.spans, ...this.spans.map(span => ({ ...span, start: span.start + prefix.length }))]
     this.draftText = prefix + this.draft

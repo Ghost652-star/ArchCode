@@ -19,7 +19,7 @@ export function useResizablePanels(workspace: string) {
   const [filesOpen, setFilesOpen] = useState(() => localStorage.getItem('ac-files-open') === '1')
   const [drawer, setDrawer] = useState<'sidebar' | 'files' | null>(null)
   const [gitRequest, setGitRequest] = useState<{ workspace: string; changes?: boolean } | null>(null)
-  const [fileRequest, setFileRequest] = useState<{ workspace: string; path: string } | null>(null)
+  const [fileRequest, setFileRequest] = useState<{ workspace: string; path: string; line?: number; end?: number } | null>(null)
   const [dragging, setDragging] = useState(false)
   const [animating, setAnimating] = useState(false)
   const dragBase = useRef(0)
@@ -105,10 +105,10 @@ export function useResizablePanels(workspace: string) {
     setAnimating(true)
   }
 
-  function openFile(path: string) {
+  function openFile(path: string, line?: number, end?: number) {
     if (!showFiles) toggleFiles()
     setGitRequest(null)
-    setFileRequest({ workspace, path })
+    setFileRequest({ workspace, path, line, end })
   }
 
   function openGit(changes = false) {

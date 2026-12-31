@@ -1,5 +1,7 @@
 import { Plus, ShieldCheck, ChevronDown, ArrowUp, ListPlus, ChartNoAxesColumn } from 'lucide-react'
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { TurnControls } from './TurnControls'
+import type { Clip } from '../state/sessionState'
 import { api } from '../api'
 import { fmtInt, fmtPercent, fmtTokens } from '../format'
 import type { ContextInfo, UsageTotal } from '../types'
@@ -16,6 +18,8 @@ interface Props {
   planMode: boolean
   modelName: string
   providers: Array<{ name: string; model: string; protocol: string }>
+  clips: Clip[]
+  changeClips: (clips:Clip[])=>void
   sessionId: string
   /** 当前会话生效模型(服务端口径:override 或全局默认)。 */
   sessionModel: { provider: string; model: string; override: boolean } | null
@@ -53,7 +57,7 @@ export default function Composer({
   planMode,
   modelName,
   providers,
-  sessionId,
+  clips, changeClips, sessionId,
   sessionModel,
   onSessionModelChange,
   onSend,
@@ -254,6 +258,7 @@ export default function Composer({
     <div className={styles.root} ref={rootRef} onKeyDown={e => {
       if (e.key === 'Escape' && !e.nativeEvent.isComposing) setPopup(null)
     }}>
+      <TurnControls clips={clips} change={changeClips} id={sessionId} draft={draft} setDraft={setDraft} running={running} error={onError} />
       <div className={styles.editor}>
         <textarea
           ref={editorRef}

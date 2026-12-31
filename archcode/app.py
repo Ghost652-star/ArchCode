@@ -794,6 +794,15 @@ class ArchCodeApp(App):
         if not text:
             return
 
+        if text.split(maxsplit=1)[0] == "/steer":
+            body = text[6:].strip()
+            queue = getattr(self, "_steering_queue", None)
+            if queue is None or not body:
+                self.notify("运行中使用 /steer 补充内容")
+            else:
+                queue.append(body)
+                self.notify("等待下一次模型决策，补充指令不会替代审批")
+            return
         has_active_input = (
             self._input_queue_task is not None
             and not self._input_queue_task.done()
@@ -1034,6 +1043,39 @@ class ArchCodeApp(App):
         self._streaming = True
         self._thinking_widget = None  # 初始化（首次 StreamText 时创建）
 
+        self._steering_queue = deque()
+
+        def drain(conv):
+            consumed = False
+            while self._steering_queue:
+                note = self._steering_queue.popleft()
+                conv.add_user(note)
+                self._append_message(Static("已接收补充 · " + note, markup=False))
+                consumed = True
+            return consumed
+
+        self._agent._steering = drain
+        from archcode.turns import Turn, current, record
+        from types import SimpleNamespace
+        from uuid import uuid4
+        turn = None
+        turn_binding = None
+        turn_failed = False
+        work_dir = getattr(self._agent, "_work_dir", None)
+        if self._session is not None and self._session_manager is not None and work_dir is not None:
+            try:
+                self._session.flush()
+                offset = self._session.path.stat().st_size
+                rt = SimpleNamespace(
+                    workspace=SimpleNamespace(work_dir=work_dir, session_manager=self._session_manager),
+                    agent=self._agent, session_id=self._session.id,
+                )
+                turn = Turn(rt, uuid4().hex)
+                turn_binding = current.set(turn)
+                record("start", model=getattr(self._agent._client, "model", "") or "", offset=offset)
+            except Exception:
+                turn = None
+                turn_binding = None
         events = self._agent.run(text, self._conversation)
         try:
             self._thinking_start = time.monotonic()
@@ -1179,8 +1221,21 @@ class ArchCodeApp(App):
                     self._response_row = None
                     self._sync_ctx_tokens_from_conversation()
         except Exception as e:
+            turn_failed = True
             self._show_error(f"Error: {e}")
         finally:
+            if turn is not None:
+                try:
+                    aborted = self._agent._abort_event.is_set()
+                    record("end", status="cancelled" if aborted else ("failed" if turn_failed else "finished"), aborted=aborted)
+                except Exception:
+                    pass
+            if turn_binding is not None:
+                current.reset(turn_binding)
+            self._agent._steering = None
+            for note in self._steering_queue:
+                self._append_message(Static("未送达 · " + note, markup=False))
+            self._steering_queue = None
             await events.aclose()
             self._streaming = False
             self._response_widget = None

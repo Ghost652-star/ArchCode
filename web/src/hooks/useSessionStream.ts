@@ -43,6 +43,9 @@ export function useSessionStream(callbacks: Callbacks) {
     if (['task_activity', 'session_activity', 'user_message', 'compact_finished', 'tool_result'].includes(event.type)) {
       session.activityVersion++
     }
+    if (String(event.type).startsWith('steer_') || ['turn_started', 'turn_completed'].includes(event.type)) {
+      window.dispatchEvent(new CustomEvent('archcode-steer', { detail: event }))
+    }
     switch (event.type) {
       case 'instruction_diagnostics':
         if (Array.isArray(event.diagnostics)) {
@@ -73,6 +76,9 @@ export function useSessionStream(callbacks: Callbacks) {
         if (!event.is_error && ['WriteFile', 'EditFile'].includes(String(event.tool_name))) {
           handlers.current.fileChanged(session.workspace)
         }
+        break
+      case 'file_restored':
+        handlers.current.fileChanged(session.workspace)
         break
       case 'compact_finished':
       case 'usage': {
@@ -135,6 +141,7 @@ export function useSessionStream(callbacks: Callbacks) {
       handlers.current.rename(session, view.session_id)
       session.items = historyToItems(view.history)
       session.queued = view.queued_count
+      session.parentSession = view.parent_session ?? ''
       const activeTools = new Set(view.active_tool_ids)
       for (const item of session.items) {
         if (item.kind === 'tool' && activeTools.has(item.toolId)) item.running = true

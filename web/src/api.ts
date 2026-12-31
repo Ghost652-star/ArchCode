@@ -142,12 +142,13 @@ export const api = {
       permissions: WireEvent[]
       queued_count: number
       active_tool_ids: string[]
+      parent_session?: string
     }>(`/api/sessions/${sessionId}/view`),
 
-  chat: (sessionId: string, text: string, clientMessageId: string, references?: string[]) =>
+  chat: (sessionId: string, text: string, clientMessageId: string, references?: string[], clips?: unknown[]) =>
     jsonFetch<{ ok: boolean; session_id: string; run_id: string; duplicate?: boolean; queued?: boolean; position?: number }>('/api/chat', {
       method: 'POST',
-      body: JSON.stringify({ session_id: sessionId, text, client_message_id: clientMessageId, references: references?.length ? references : undefined }),
+      body: JSON.stringify({ session_id: sessionId, text, clips, client_message_id: clientMessageId, references: references?.length ? references : undefined }),
     }),
 
   abort: (sessionId: string, runId: string) =>

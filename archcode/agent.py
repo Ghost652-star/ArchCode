@@ -230,6 +230,7 @@ class LLMResponse:
     output_tokens: int = 0
     cache_read: int = 0
     cache_creation: int = 0
+    cache_known: bool = True
 
 
 class StreamCollector:
@@ -275,6 +276,7 @@ class StreamCollector:
                     self.response.output_tokens = event.output_tokens
                     self.response.cache_read = event.cache_read
                     self.response.cache_creation = event.cache_creation
+                    self.response.cache_known = bool(getattr(event, "cache_known", True))
         finally:
             if close := getattr(stream, "aclose", None):
                 await close()
@@ -868,11 +870,13 @@ class Agent:
                     decision = Decision(
                         effect="ask",
                         reason="Skill 专属工具在 Plan 模式下需要确认(保持只读契约)",
+                        layer="skill_plan",
                     )
                 else:
                     decision = Decision(
                         effect="allow",
                         reason="Skill 专属工具(激活该 Skill 即已同意)",
+                        layer="skill_tool",
                     )
             else:
                 decision = checker.check(
@@ -880,6 +884,11 @@ class Agent:
                     category=getattr(tool, "category", "read"),
                     arguments=normalized_args,
                 )
+            from archcode.operations import diagnostic
+            diagnostic(
+                "permission", decision.effect, tc.tool_name,
+                layer=getattr(decision, "layer", ""),
+            )
             if decision.effect == "deny":
                 log.info(
                     "permission denied: tool=%s reason=%s",
@@ -949,10 +958,12 @@ class Agent:
                     command=normalized_args.get("command") if tc.tool_name == "Bash" else None,
                 )
                 yield req
+                diagnostic("approval", "asked", tc.tool_name)
                 value = await wait_hitl_answer(future, self._abort_event)
                 if value is HITL_ABORTED:
                     # 等待回答时用户按了停:写占位结果,循环下一轮开头退出
                     log.info("hitl aborted while waiting: tool=%s", tc.tool_name)
+                    diagnostic("approval", "aborted", tc.tool_name)
                     yield (
                         ToolResult(
                             output="[中断] 对话已被用户取消,该确认未获得回答。",
@@ -965,6 +976,7 @@ class Agent:
 
                 # 解析用户决策
                 if tc.tool_name == "AskUserQuestion":
+                    diagnostic("approval", "answered", tc.tool_name)
                     user_answer = value if value else "用户没选择"
                     yield (
                         ToolResult(
@@ -979,6 +991,7 @@ class Agent:
                     allowed = bool(value)
                     if not allowed:
                         log.info("user denied tool=%s", tc.tool_name)
+                        diagnostic("approval", "denied", tc.tool_name)
                         yield (
                             ToolResult(
                                 output=f"用户拒绝了工具 '{tc.tool_name}' 的执行请求。",
@@ -988,6 +1001,7 @@ class Agent:
                             False,
                         )
                         return
+                    diagnostic("approval", "allowed", tc.tool_name)
                     # 允许 → 继续执行工具（透传到下面）
 
         # ── 执行工具(§18.8 步骤 11) ──
@@ -1186,6 +1200,7 @@ class Agent:
     ) -> AsyncIterator[AgentEvent]:
         client = self._client
         recorder = self._progress_recorder
+        from archcode.turns import record as turn_record
         request_options = {}
         if self._max_output_tokens is not None:
             request_options["max_output_tokens"] = self._max_output_tokens
@@ -1259,6 +1274,9 @@ class Agent:
             # 无论正常结束、异常还是被消费方取消(GeneratorExit),都保证不留下
             # 悬空的 tool_calls —— 否则该会话之后每条消息都被 API 400 拒绝。
             while True:
+                drain = getattr(self, "_steering", None)
+                if drain and not abort.is_set():
+                    drain(conversation)
                 iteration += 1
 
                 # 用户主动打断:每轮开头检查,避免半路强行 cancel SDK 请求
@@ -1395,6 +1413,14 @@ class Agent:
                             )
                             if recorder is not None and started_flag:
                                 recorder.finish_compression(conversation.current_tokens(), isinstance(event, CompactEvent))
+                            from archcode.operations import diagnostic as _diag
+                            if isinstance(event, CompactEvent):
+                                _diag("compression", "success", "auto",
+                                      before=conversation.current_tokens())
+                            elif isinstance(event, str):
+                                _diag("compression", "failed", "auto", code=event[:120])
+                            else:
+                                _diag("compression", "skipped", "auto")
                             # 只在 started_flag 非空时才发任何进度事件
                             if started_flag:
                                 yield CompactStarted(mode="auto")
@@ -1518,6 +1544,13 @@ class Agent:
                             )
                             if recorder is not None and force_started_flag:
                                 recorder.finish_compression(conversation.current_tokens(), isinstance(compact_event, CompactEvent))
+                            from archcode.operations import diagnostic as _diag
+                            if isinstance(compact_event, CompactEvent):
+                                _diag("compression", "success", "force")
+                            elif isinstance(compact_event, str):
+                                _diag("compression", "failed", "force", code=compact_event[:120])
+                            else:
+                                _diag("compression", "skipped", "force")
                             # 仅在真的进 LLM 之后,才把 Started/Progress 事件投出去
                             if force_started_flag:
                                 yield CompactStarted(mode="force")
@@ -1628,6 +1661,11 @@ class Agent:
                         self.total_input_tokens, self.total_output_tokens,
                         result_collector.response.cache_read, result_collector.response.cache_creation,
                     )
+                from archcode.turns import record_client_usage
+                record_client_usage(
+                    self._client, result_collector.response,
+                    "sub" if self._spawned else "main",
+                )
                 yield UsageEvent(
                     input_tokens=result_collector.response.input_tokens,
                     output_tokens=result_collector.response.output_tokens,
@@ -1676,6 +1714,8 @@ class Agent:
                         result_collector.response.cache_read,
                         result_collector.response.cache_creation,
                     )
+                    if drain and not abort.is_set() and drain(conversation):
+                        continue
                     # ── observe: turn_end(hooks-design §3,每 Task 一次) ──
                     if self._hook_engine is not None:
                         hook_ctx = self._build_hook_context(
@@ -1746,6 +1786,7 @@ class Agent:
                                 is_error=result.is_error,
                             )
                             tool_results.append(block)
+                            turn_record("tool", name=tc.tool_name, uid=tc.tool_id, failed=result.is_error, elapsed=elapsed)
                             yield ToolResultEvent(
                                 tool_id=tc.tool_id,
                                 tool_name=tc.tool_name,
@@ -1783,6 +1824,7 @@ class Agent:
                                 is_error=result.is_error,
                             )
                             tool_results.append(block)
+                            turn_record("tool", name=tc.tool_name, uid=tc.tool_id, failed=result.is_error, elapsed=elapsed)
                             yield ToolResultEvent(
                                 tool_id=tc.tool_id,
                                 tool_name=tc.tool_name,

@@ -14,7 +14,7 @@ interface Props {
   /** 服务端绑定工作区(树根)。 */
   workDir: string
   items?: Item[]
-  request?: { workspace: string; path: string } | null
+  request?: { workspace: string; path: string; line?: number; end?: number } | null
   refreshVersion?: number
   onClose?: () => void
   showBrowsingHint?: boolean
@@ -51,14 +51,16 @@ export default function FilePanel({ onOverview, workDir, items = [], showBrowsin
     }
   }, [storageKey, paths, active])
 
-  const openFile = useCallback((path: string) => {
+  const [focus, setFocus] = useState<{ line: number; end: number; seq: number } | null>(null)
+  const openFile = useCallback((path: string, line?: number, end?: number) => {
     setPaths((prev) => prev.includes(path) ? prev : [...prev, path])
     setView('files')
     setActive(path)
+    setFocus(typeof line === 'number' ? { line, end: typeof end === 'number' ? end : line, seq: Date.now() } : null)
   }, [])
 
   useEffect(() => {
-    if (request?.workspace === workDir) openFile(request.path)
+    if (request?.workspace === workDir) openFile(request.path, request.line, request.end)
   }, [request, workDir, openFile])
 
   function closeTab(path: string) {
@@ -108,7 +110,8 @@ export default function FilePanel({ onOverview, workDir, items = [], showBrowsin
       )}
       <div className={styles.body} hidden={view !== 'files'}>
         {active ? (
-          <FilePreview key={active} workspace={workDir} path={active} refreshSignal={refreshSignal} />
+          <FilePreview key={active} workspace={workDir} path={active} refreshSignal={refreshSignal}
+            focusLine={focus?.line} focusEnd={focus?.end} focusSeq={focus?.seq} />
         ) : (
           <FileTree
             workDir={workDir}

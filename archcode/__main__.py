@@ -191,7 +191,7 @@ def main() -> None:
                 agent = _build_agent_sync(config, work_dir, tool_registry)
                 _wire_hooks(config, work_dir, agent)
                 skill_executor = _wire_skills(agent, tool_registry, work_dir)
-                _wire_agents(agent, tool_registry, work_dir, skill_executor)
+                _wire_agents(config, agent, tool_registry, work_dir, skill_executor)
                 await _run_prompt(agent, args.p, mcp_manager, work_dir)
 
             asyncio.run(_oneshot())
@@ -214,7 +214,7 @@ def main() -> None:
             agent = _build_agent_sync(config, work_dir, tool_registry)
             _wire_hooks(config, work_dir, agent)
             skill_executor = _wire_skills(agent, tool_registry, work_dir)
-            _wire_agents(agent, tool_registry, work_dir, skill_executor)
+            _wire_agents(config, agent, tool_registry, work_dir, skill_executor)
 
             app = ArchCodeApp(
                 agent=agent,

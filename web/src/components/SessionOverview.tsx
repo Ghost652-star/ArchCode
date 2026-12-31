@@ -11,7 +11,12 @@ import { extractDiff } from './DiffBlock'
 import { fileGroups, isActive, planPreview, taskGroups, usageColor, type Task, type Compression, type FileAccess } from './overviewData'
 import s from './SessionOverview.module.css'
 
+import Reports from './Reports'
+import Studio from './Studio'
 interface Props {
+  onBranch:(id:string,text:string)=>void
+  parentSession?:string
+  onParent?:()=>void
   activity: ReturnType<typeof useActivity>
   sessionId: string
   workspace: string
@@ -125,7 +130,7 @@ function TaskList({ tasks, select }: { tasks: Task[]; select: (task: Task) => vo
             <b className={s.cut}>{task.name}</b>
             {parent && <small className={s.cut}>来自 {parent.name}</small>}
             <span className={s.clamp}>{isActive(task) && task.activity || task.task || task.role}</span>
-            <small>{[labels[task.phase ?? ''] ?? labels[task.status], elapsed(task.elapsed), task.tool_calls != null && task.tool_calls + ' 次调用'].filter(Boolean).join(' · ')}</small>
+            <small>{[task.model, labels[task.phase ?? ''] ?? labels[task.status], elapsed(task.elapsed), task.tool_calls != null && task.tool_calls + ' 次调用'].filter(Boolean).join(' · ')}</small>
           </span>
           <ChevronRight size={14}/>
         </button>
@@ -168,7 +173,7 @@ function TaskDetail({ sessionId, task, refresh, revision }: { sessionId: string;
       <div className={s.line}>
         <Avatar task={task}/>
         <div className={s.grow}><b>{task.name}</b>
-          <small>{[task.role, labels[task.phase ?? ''] ?? labels[task.status], elapsed(task.elapsed)].filter(Boolean).join(' · ')}</small>
+          <small>{[task.role, task.model, labels[task.phase ?? ''] ?? labels[task.status], elapsed(task.elapsed)].filter(Boolean).join(' · ')}</small>
         </div>
       </div>
       <p>{detail?.task || task.task}</p>
@@ -372,6 +377,9 @@ export default function SessionOverview(props: Props) {
     <div ref={content} className={s.content} key={page} tabIndex={-1} data-back={backwards}>
       {error && <p role="alert">活动记录加载失败，请点击刷新。</p>}
       {page === 'summary' && <>
+        {props.parentSession && <div className="opHint">此会话从原会话 {props.parentSession.slice(0, 8)} 创建的分支继续，不会自动修改磁盘文件。
+          {props.onParent && <button type="button" onClick={props.onParent}>返回原会话</button>}</div>}
+        <Reports key={sessionId} id={sessionId} branch={props.onBranch}/>
         {todos.length > 0 && <Plan todos={todos} more={() => navigate('plan')}/>}
         {tasks.length > 0 && <section>
           <Heading hint={tasks.length} action={agents}>子智能体</Heading>
@@ -406,7 +414,7 @@ export default function SessionOverview(props: Props) {
           {files.length > 5 && <button className={s.line} onClick={() => navigate('files')}>查看全部记录 <ChevronRight size={14}/></button>}
         </section>}
       </>}
-      {page === 'agents' && <TaskList tasks={tasks} select={selectTask}/>}
+      {page === 'agents' && <Studio tasks={tasks} select={selectTask}><TaskList tasks={tasks} select={selectTask}/></Studio>}
       {page === 'detail' && (task
         ? <TaskDetail task={task} sessionId={sessionId} refresh={refresh} revision={revision}/>
         : <p>找不到当前任务记录。</p>)}

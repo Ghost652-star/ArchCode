@@ -46,7 +46,7 @@ export function useSessions(notify: (message: string) => void) {
     },
   })
 
-  async function open(ws: string, requested?: string, fresh = false) {
+  async function open(ws: string, requested?: string, fresh = false, initialDraft?: string) {
     const token = ++navigation.current
     const previous = selections.get(ws)
     const emptyDraft = previous?.id.startsWith('draft-') && !previous.sending &&
@@ -83,6 +83,7 @@ export function useSessions(notify: (message: string) => void) {
         }
       }
       if (token !== navigation.current) return
+      if(initialDraft) session.setDraft(initialDraft)
       active.current = session
       session.unread = false
       selections.set(ws, session)
@@ -127,7 +128,7 @@ export function useSessions(notify: (message: string) => void) {
     s.retry = undefined
     update()
     try {
-      const result = await api.chat(s.id, message.text, message.clientId, message.references)
+      const result = await api.chat(s.id, message.text, message.clientId, message.references, message.clips)
       rename(s, result.session_id)
       if (result.run_id !== s.runId) {
         if (result.duplicate || result.queued) {
@@ -150,6 +151,7 @@ export function useSessions(notify: (message: string) => void) {
   function send(s: SessionState, text: string) {
     if (s.sending || s.loading || s.retry) return false
     void submit(s, s.pending(text))
+    s.clips = []
     return true
   }
 

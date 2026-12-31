@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Check, Copy, CopyX } from 'lucide-react'
 import { Highlight, themes } from 'prism-react-renderer'
 import styles from './CodeBlock.module.css'
@@ -81,13 +81,25 @@ export function CopyButton({ text, className, label = '复制' }: {
 interface Props {
   code: string
   language?: string
+  path?: string
   lineNumbers?: boolean
+  focusLine?: number
+  focusEnd?: number
+  focusSeq?: number
 }
 
 /** Prism 高亮代码块:主题跟随 data-theme;行号可选(设计 §10.9-1)。 */
-export default function CodeBlock({ code, language, lineNumbers = false }: Props) {
+export default function CodeBlock({ code, language, path, lineNumbers = false, focusLine, focusEnd, focusSeq }: Props) {
   const dark = document.documentElement.dataset.theme === 'dark'
   const content = code.replace(/\n$/, '')
+  const preRef = useRef<HTMLPreElement>(null)
+  const from = focusLine ?? 0
+  const to = Math.max(from, focusEnd ?? from)
+  useEffect(() => {
+    if (!from || !preRef.current) return
+    const row = preRef.current.querySelector(`[data-row="${from}"]`)
+    row?.scrollIntoView({ block: 'center' })
+  }, [from, to, focusSeq, content])
   const body = (
     <Highlight
       theme={dark ? themes.vsDark : themes.vsLight}
@@ -95,16 +107,17 @@ export default function CodeBlock({ code, language, lineNumbers = false }: Props
       language={(language ?? 'markup') as never}
     >
       {({ className, style, tokens, getLineProps, getTokenProps }) => (
-        <pre
+        <pre ref={preRef} data-source={path ? "file" : "assistant"} data-path={path}
           className={`${className} ${styles.pre} ${lineNumbers ? styles.withNumbers : ''}`}
           style={{ color: style.color }}
         >
           {tokens.map((line, i) => {
             const lineProps = getLineProps({ line })
             return (
-              <div key={i} {...lineProps} className={`${lineProps.className} ${styles.line}`}>
+              <div key={i} {...lineProps} data-hit={i + 1 >= from && i + 1 <= to ? 'true' : undefined}
+                className={`${lineProps.className} ${styles.line}`}>
                 {lineNumbers && <span className={styles.lineNo}>{i + 1}</span>}
-                <span className={styles.lineText}>
+                <span data-row={i+1} className={styles.lineText}>
                   {line.map((token, key) => (
                     <span key={key} {...getTokenProps({ token })} />
                   ))}

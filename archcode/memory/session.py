@@ -198,6 +198,7 @@ class SessionMeta:
     id: str
     title: str = ""
     message_count: int = 0
+    parent_session: str = ""
     created_at_ms: int = field(default_factory=_now_ms)
     last_active_ms: int = field(default_factory=_now_ms)
     # 会话累计 LLM 用量(webui 统计用;JSONL 正文不写 usage 记录,
@@ -218,6 +219,7 @@ class SessionMeta:
                 "id": self.id,
                 "title": self.title,
                 "message_count": self.message_count,
+                "parent_session": self.parent_session,
                 "created_at_ms": self.created_at_ms,
                 "last_active_ms": self.last_active_ms,
                 "input_tokens": self.input_tokens,
@@ -248,6 +250,7 @@ class SessionMeta:
                 id=str(data["id"]),
                 title=str(data.get("title", "")),
                 message_count=int(data.get("message_count", 0)),
+                parent_session=str(data.get("parent_session", "")),
                 created_at_ms=int(data["created_at_ms"]),
                 last_active_ms=int(data["last_active_ms"]),
                 input_tokens=int(data.get("input_tokens", 0)),
@@ -335,6 +338,11 @@ class Session:
         self.meta.cache_creation_tokens += int(cache_creation)
         self.meta.llm_rounds += 1
         self._touch_meta()
+
+    def flush(self) -> None:
+        """把缓冲区内容刷到磁盘（计算轮次起点偏移前调用）。"""
+        if not self._file.closed:
+            self._file.flush()
 
     def close(self) -> None:
         """关闭活跃会话句柄；重复调用安全。"""

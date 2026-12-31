@@ -71,3 +71,9 @@
   padding: 0 20px 0 0;
   white-space: pre;
 }
+
+/* 历史代码引用定位:高亮行范围,不改变 Prism 内联 token 配色。 */
+.line[data-hit] {
+  background: var(--ac-brand-soft);
+  box-shadow: inset 2px 0 0 var(--ac-brand-ink);
+}

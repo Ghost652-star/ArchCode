@@ -103,7 +103,16 @@ def _wire_agents(config, agent: Agent, tool_registry, work_dir: Path, skill_exec
     agent._team_manager = team_manager
     teams_config = getattr(config, "teams", None)
 
+    def child_client(alias):
+        candidates = [p for p in config.providers if p.name == alias]
+        if not candidates:
+            candidates = [p for p in config.providers if p.model == alias]
+        if len(candidates) != 1 or not candidates[0].resolve_api_key():
+            raise ValueError("子 Agent 模型未配置、名称不唯一或缺少密钥")
+        return create_client(candidates[0])
+
     agent_tool = AgentTool(
+        llm_factory=child_client,
         agent_loader=loader,
         task_manager=task_manager,
         parent_agent=agent,

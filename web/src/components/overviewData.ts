@@ -5,6 +5,8 @@ export interface Task {
   name: string
   role?: string
   task?: string
+  model?: string
+  parallel?: boolean
   status: string
   parent_id?: string
   elapsed?: number

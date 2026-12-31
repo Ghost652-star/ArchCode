@@ -105,8 +105,8 @@ class _TeammateChecker:
                 )
             except Exception:
                 log.warning("Team permission notification failed")
-                return Decision(effect="deny", reason="需要用户确认，未能通知负责人")
-            return Decision(effect="deny", reason="本次操作已拒绝，已通知负责人协助处理")
+                return Decision(effect="deny", reason="需要用户确认，未能通知负责人", layer="team_permission")
+            return Decision(effect="deny", reason="本次操作已拒绝，已通知负责人协助处理", layer="team_permission")
         return decision
 
 
@@ -247,6 +247,7 @@ class _SubAgentChecker:
             return Decision(
                 effect="deny",
                 reason="子 agent 不支持交互确认:该调用需要权限但无法询问用户(§10)",
+                layer="subagent",
             )
         return decision
 
@@ -427,11 +428,23 @@ class AgentTool(Tool):
             if wt is not None:
                 task_text = build_worktree_notice(str(parent._work_dir), wt.path) + "\n\n" + p.prompt
 
-            # selectLLM 三级优先(§3.2):params.model → definition.model → 父 client
+            # selectLLM 优先级:显式 params.model → 定义 model（inherit 即继承父）
+            # → 角色映射（项目→用户）→ 继承父 client
             client = parent._client
-            alias = p.model or (definition.model if definition.model not in ("", "inherit") else None)
+            from archcode.operations import role_model
+            if p.model:
+                alias = p.model
+            elif definition.model == "inherit":
+                alias = None
+            elif definition.model:
+                alias = definition.model
+            else:
+                alias = role_model(getattr(parent, "_work_dir", None), definition.agent_type)
             if alias and self._llm_factory is not None:
-                sub_client = self._llm_factory(alias)  # 别名解析失败返回 None → 回落父
+                try:
+                    sub_client = self._llm_factory(alias)
+                except ValueError as exc:
+                    return ToolResult(f"Error: 子 Agent 模型不可用: {exc}", is_error=True)
                 if sub_client is not None:
                     client = sub_client
 
@@ -453,7 +466,7 @@ class AgentTool(Tool):
                     fork_style=fork_mode,
                     inject_task=not fork_mode,
                     task="" if fork_mode else task_text,
-                    model_alias=p.model or "",
+                    model_alias=alias or "",
                     client=client,
                     resume=False,
                 )

@@ -38,7 +38,7 @@ npm --prefix web run build
 uv run archcode --web -w "../my-project"
 ```
 
-Open [localhost:8000](http://localhost:8000) for the web UI. Press Ctrl+K to search commands, sessions, and files. Use @ to reference files or / to list commands.
+Open [localhost:8000](http://localhost:8000) for the web UI. Press Ctrl+K to search commands, sessions, files, and conversation text. Use @ to reference files or / to list commands; select code in a file, diff, or assistant block to quote it into your next message.
 
 ## Web workspace
 
@@ -55,5 +55,16 @@ Project sessions and local settings live in each workspace’s `.archcode/` by d
 Open **Settings → Appearance** to choose one of five skins. Pick a gradient or drop in a PNG, JPEG, or static WebP image. Preview the full workspace and select **Apply** to save. Automatic dimming fades the background during conversations, tool runs, and file review. Switching skins preserves your typography and layout density.
 
 The Web app stores images in the current browser profile for this site. The desktop app stores them in your chosen user data directory. [View the appearance settings](assets/screenshots/appearance.png).
+
+## Coding Workflow and Runtime Management
+
+> Available in the current source. The Windows v0.3.5 installer does not include these features yet.
+
+- **Code references**: select consecutive lines in file previews, Git diffs, or assistant code blocks and choose "Quote into chat" (up to 10 snippets / 32,000 characters). References stay with the draft; in history you can expand the original text, see the source file and line range, and choose "Locate source file" to highlight those lines (diff old sides and assistant code blocks keep the quoted text only).
+- **Message search**: `Ctrl+K` searches visible conversation text, opens read-only original messages with keyword highlights, and jumps between matches. The workspace-local index builds in a background thread and can be rebuilt from Settings → Operations.
+- **Live steering**: while a task is running, "Add to current task" injects an instruction at the next safe decision point without interrupting an in-flight model call or tool. Pending instructions can be withdrawn; undelivered ones can be put back into the composer. Terminal users can run `/steer <text>`.
+- **Execution reports and safe restore**: the session overview shows per-turn file changes, command exit codes, failed tools, sub-tasks and token use. Controlled EditFile/WriteFile changes can be previewed and undone; files modified outside the turn are refused, and each restore keeps an inverse snapshot. Branches from historical messages start a new session without touching files on disk.
+- **Operations**: inspect token/cache/cost statistics and trends, configure per-role sub-agent model policies and prices, tune retention and optional diagnostic logging, and clean checkpoints, tool results, usage history, or the search index by category.
+- **Multi-agent studio**: the Agents view offers a task list, a parent/child relationship graph, and an optional 2D pixel virtual office using real task phases, models, tool counts, elapsed time and worktrees, adapting to the active theme, skin and reduced-motion preference.
 
 See the [architecture diagram](README.md#架构) and [Windows build instructions](README.md#构建与发布).
