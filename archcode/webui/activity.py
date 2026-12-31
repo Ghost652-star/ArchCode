@@ -13,6 +13,8 @@ from archcode.logctx import get_task_id, safe_preview as _preview
 
 log = logging.getLogger(__name__)
 _LIMIT = 5 * 1024 * 1024
+_TASK_TTL_MS = 15 * 24 * 60 * 60 * 1000
+_ACTIVE = {"running", "queued", "retrying", "rate_limited", "waiting", "pending"}
 
 
 def _now():
@@ -58,6 +60,9 @@ class ActivityStore:
                 for step in row.get("steps", []):
                     if step["status"] == "running":
                         step["status"] = "interrupted"
+        # 载入会话时顺手剔除超过 15 天的已结束子任务，并重写活动文件。
+        if self._prune_tasks():
+            self._compact()
 
     def bind(self, manager):
         self._manager = manager
@@ -223,6 +228,43 @@ class ActivityStore:
                                   input_tokens=bg.progress.input_tokens,
                                   output_tokens=bg.progress.output_tokens,
                                   tool_calls=bg.progress.tool_call_count))
+        if self._prune_tasks():
+            self._compact()
+            self._notify_activity()
+
+    def _prune_tasks(self, *, include_finished: bool = False, now: int | None = None) -> int:
+        """Remove finished task records past the 15-day retention window (or all finished ones)."""
+        now = _now() if now is None else now
+        removed = 0
+        for key, row in list(self._tasks.items()):
+            if key in self._live or row.get("status") in _ACTIVE:
+                continue
+            if include_finished:
+                expired = True
+            else:
+                stamp = row.get("ended_at") or row.get("started_at") or 0
+                expired = bool(stamp) and now - stamp > _TASK_TTL_MS
+            if expired:
+                del self._tasks[key]
+                removed += 1
+        return removed
+
+    def _notify_activity(self):
+        if self._closed or not self.on_change:
+            return
+        try:
+            self.on_change({"type": "session_activity"})
+        except Exception:
+            log.exception("activity listener failed")
+
+    def clear_tasks(self) -> int:
+        """Remove finished task records from memory and rewrite the session activity file."""
+        removed = self._prune_tasks(include_finished=True)
+        if removed:
+            if not self._closed:
+                self._compact()
+            self._notify_activity()
+        return removed
 
     def _summary(self, task_id):
         result = {k: v for k, v in self._tasks[task_id].items() if k != "steps"}

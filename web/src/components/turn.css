@@ -108,3 +108,9 @@
 
 .userClipGo{display:inline-block;margin:4px 0 2px;padding:2px 8px;border:1px solid var(--ac-border-l1);border-radius:6px;background:var(--ac-bg-layer-1);color:var(--ac-label-secondary);font-size:11px;cursor:pointer}
 .userClipGo:hover{color:var(--ac-label-primary);border-color:var(--ac-border-l2)}
+
+.taskCleanBar{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:4px 0 8px}
+.taskCleanBar small{color:var(--ac-label-tertiary);font-size:12px}
+.taskCleanBar button{font:inherit;font-size:12px;color:inherit;background:var(--ac-bg-panel);border:1px solid var(--ac-border-l2);border-radius:8px;padding:3px 9px;cursor:pointer}
+.taskCleanBar button:hover:not(:disabled){background:var(--ac-bg-hover)}
+.taskCleanBar button:disabled{opacity:.4;cursor:default}

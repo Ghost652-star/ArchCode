@@ -321,6 +321,8 @@ export default function SessionOverview(props: Props) {
     context, usage, onFile, items, refreshVersion } = props
   const [page, setPage] = useState(initialPage || 'summary')
   const [selected, setSelected] = useState('')
+  const [clearing, setClearing] = useState(false)
+  const [clearError, setClearError] = useState('')
   const [git, setGit] = useState<GitStatus>()
   const [revision, setRevision] = useState(0)
   const [backwards, setBackwards] = useState(false)
@@ -352,6 +354,22 @@ export default function SessionOverview(props: Props) {
   const finished = compressions.filter(c => c.status === 'completed').length
   const agents = () => navigate('agents')
   const selectTask = (task: Task) => { setSelected(task.id); navigate('detail') }
+  const finishedTasks = tasks.filter(t => !isActive(t)).length
+  async function clearFinishedTasks() {
+    if (!finishedTasks || clearing) return
+    if (!window.confirm(`清除 ${finishedTasks} 条已结束的子智能体记录？运行中的任务、其他历史记录和会话消息不受影响。`)) return
+    setClearing(true)
+    setClearError('')
+    try {
+      await jsonFetch(`/api/sessions/${encodeURIComponent(sessionId)}/tasks`, { method: 'DELETE' })
+      setSelected('')
+      refresh()
+    } catch (e) {
+      setClearError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setClearing(false)
+    }
+  }
 
   return <div className={s.root} onKeyDown={e => {
     if (e.key === 'Escape' && page !== 'summary') {
@@ -414,7 +432,16 @@ export default function SessionOverview(props: Props) {
           {files.length > 5 && <button className={s.line} onClick={() => navigate('files')}>查看全部记录 <ChevronRight size={14}/></button>}
         </section>}
       </>}
-      {page === 'agents' && <Studio tasks={tasks} select={selectTask}><TaskList tasks={tasks} select={selectTask}/></Studio>}
+      {page === 'agents' && <>
+        <div className="taskCleanBar">
+          <small>已结束的子智能体记录保留 15 天，超时自动清除。</small>
+          {finishedTasks > 0 && <button type="button" onClick={clearFinishedTasks} disabled={clearing}>
+            {clearing ? '正在清除…' : `清除已结束记录（${finishedTasks}）`}
+          </button>}
+        </div>
+        {clearError && <p role="alert" className="opHint">清除失败：{clearError}</p>}
+        <Studio tasks={tasks} select={selectTask}><TaskList tasks={tasks} select={selectTask}/></Studio>
+      </>}
       {page === 'detail' && (task
         ? <TaskDetail task={task} sessionId={sessionId} refresh={refresh} revision={revision}/>
         : <p>找不到当前任务记录。</p>)}

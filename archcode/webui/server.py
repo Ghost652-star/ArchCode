@@ -1523,6 +1523,15 @@ async def list_session_tasks(session_id: str):
     return api_tasks(session_id)
 
 
+@app.delete("/api/sessions/{session_id}/tasks")
+async def clear_session_tasks(session_id: str):
+    if _registry().writes_frozen:
+        raise HTTPException(409, "数据迁移期间无法修改")
+    rt = _session_or_error(session_id)
+    removed = rt.activity.clear_tasks() if rt.activity else 0
+    return {"ok": True, "removed": removed}
+
+
 def api_tasks(session_id: str):
     """后台任务清单(TaskManager 只读快照):状态/耗时/token/实时活动/结果预览。
 
