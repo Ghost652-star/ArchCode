@@ -46,8 +46,14 @@ The sidebar groups sessions by workspace. The conversation groups consecutive to
 
 Git review groups unstaged, staged, and untracked files. Open a file to inspect its diff. Session Changes shows diffs reported by file editing tools in the current conversation. [View the Git review screenshot](assets/screenshots/git-review.png).
 
-Under Settings → Appearance, preview themes and adjust the accent color, text size, UI density, and motion. [View the appearance screenshot](assets/screenshots/appearance.png).
-
 Project sessions and local settings live in each workspace’s `.archcode/` by default. Review ignore rules before committing. The desktop app keeps user settings in the directory chosen during installation.
+
+### Themes and wallpapers
+
+> Available in the current source. The Windows v0.3.5 installer does not include these options. Wallpapers are off by default.
+
+Open **Settings → Appearance** to choose one of five skins. Pick a gradient or drop in a PNG, JPEG, or static WebP image. Preview the full workspace and select **Apply** to save. Automatic dimming fades the background during conversations, tool runs, and file review. Switching skins preserves your typography and layout density.
+
+The Web app stores images in the current browser profile for this site. The desktop app stores them in your chosen user data directory. [View the appearance settings](assets/screenshots/appearance.png).
 
 See the [architecture diagram](README.md#架构) and [Windows build instructions](README.md#构建与发布).

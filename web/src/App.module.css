@@ -89,7 +89,7 @@
   color: var(--ac-label-tertiary);
   padding: 0 18px;
   border-bottom: 1px solid var(--ac-border-l1);
-  background: var(--ac-bg-base);
+  background: var(--ac-surface-header,var(--ac-bg-base));
 }
 
 .mainTitle {
@@ -361,7 +361,7 @@
 .overview {
   display: flex;
   flex-direction: column;
-  background: var(--ac-bg-panel);
+  background: var(--ac-surface-overview,var(--ac-bg-panel));
   overflow: hidden;
   outline: none;
   min-width: 0;
@@ -394,3 +394,5 @@
 @keyframes drawerIn { from { transform: translateX(100%); } }
 .loading { padding: 18px; color: var(--ac-label-tertiary); }
 @keyframes overviewIn { from { transform: translateY(-5px) scale(.98); opacity: 0; } }
+
+:global([data-wallpaper=on]) .frame { isolation: isolate; }

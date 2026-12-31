@@ -1,3 +1,4 @@
+import { skins, normalizeWallpaper, type SkinId, type WallpaperSettings } from './wallpaper'
 export const accents = {
   ice: ['冰蓝', '#94c5ff', '#286ac9'],
   violet: ['紫罗兰', '#b59afc', '#7351c7'],
@@ -13,6 +14,8 @@ export const codeFonts = {
 }
 
 export interface Appearance {
+  skin: SkinId
+  wallpaper: WallpaperSettings
   theme: 'light' | 'dark' | 'system'
   accent: keyof typeof accents
   fontSize: number
@@ -23,6 +26,7 @@ export interface Appearance {
 }
 
 export const defaults: Appearance = {
+  skin:'classic', wallpaper:normalizeWallpaper(),
   theme: 'system', accent: 'ice', fontSize: 16, codeSize: 14,
   codeFont: 'default', density: 'normal', motion: 'auto',
 }
@@ -34,6 +38,8 @@ function readPreferences(): Appearance {
     const prefs = JSON.parse(localStorage.getItem('ac-appearance') || '{}')
     const theme = localStorage.getItem('ac-theme')
     return {
+      skin:Object.hasOwn(skins,prefs.skin)?prefs.skin:'classic',
+      wallpaper:normalizeWallpaper(prefs.wallpaper),
       theme: theme === 'light' || theme === 'dark' ? theme : 'system',
       accent: Object.hasOwn(accents, prefs.accent) ? prefs.accent : defaults.accent,
       codeFont: Object.hasOwn(codeFonts, prefs.codeFont) ? prefs.codeFont : defaults.codeFont,
@@ -50,9 +56,23 @@ function readPreferences(): Appearance {
 let current = readPreferences()
 export function getAppearance() { return current }
 
+const listeners = new Set<()=>void>()
+let view = {prefs:current, image:undefined as Blob|undefined}
+export function subscribeAppearance(fn:()=>void) {
+  listeners.add(fn)
+  return ()=>{listeners.delete(fn)}
+}
+export function appearanceView(){return view}
+export function previewAppearance(prefs=current,image?:Blob) {
+  view={prefs,image}
+  applyAppearance()
+  listeners.forEach(fn=>fn())
+}
+
 function applyAppearance() {
   const root = document.documentElement
-  const { theme, accent, fontSize, codeSize, codeFont, density, motion } = current
+  const { theme, accent, fontSize, codeSize, codeFont, density, motion, skin } = view.prefs
+  root.dataset.skin=skin
   const dark = theme === 'system' ? colorScheme.matches : theme === 'dark'
   root.dataset.theme = dark ? 'dark' : 'light'
   root.dataset.density = density
@@ -77,7 +97,7 @@ function applyAppearance() {
 
 export function setAppearance(next: Appearance) {
   current = next
-  applyAppearance()
+  previewAppearance()
   try {
     localStorage.setItem('ac-theme', next.theme)
     localStorage.setItem('ac-appearance', JSON.stringify(next))
@@ -88,8 +108,9 @@ export function setAppearance(next: Appearance) {
 }
 
 export function initAppearance() {
-  applyAppearance()
+  current=readPreferences()
+  previewAppearance()
   colorScheme.addEventListener('change', () => {
-    if (current.theme === 'system') applyAppearance()
+    if (view.prefs.theme === 'system') applyAppearance()
   })
 }

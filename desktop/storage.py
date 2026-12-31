@@ -15,7 +15,7 @@ from archcode.paths import project_data_dir
 
 START = time.monotonic()
 LOCK = asyncio.Lock()
-USER_FILES = {"config.yaml","config.yaml.bak","AGENTS.md","agents","skills","memory",
+USER_FILES = {"appearance","config.yaml","config.yaml.bak","AGENTS.md","agents","skills","memory",
               "storage.json","ui-state.json","window.json","updates","logs"}
 VERSION = "0.3.5"
 
@@ -122,6 +122,15 @@ def operate(root, projects, busy, body):
         return {}
     report={"version":VERSION,"os":platform.platform(),"uptime":int(time.monotonic()-START),
             "workspaces":len(projects),"running":busy,"backend":"online"}
+    if __package__:
+        from .wallpapers import folder, assets
+    else:
+        from wallpapers import folder, assets
+    try:
+        images = assets(folder(root))
+        report.update(wallpapers=len(images), wallpaper_bytes=sum(p.stat().st_size for p in images))
+    except (OSError, ValueError):
+        report["wallpaper_error"] = True
     log=folders["logs"]/"backend.log"
     errors=[]
     if log.is_file():
@@ -156,7 +165,7 @@ def operate(root, projects, busy, body):
     for name,path in folders.items():
         try:
             total=size(path) if name not in ("user","install") else None
-            parts={sub:size(path/sub) for sub in ("sessions","session/tool-results","memory","skills","agents") if (path/sub).exists()}
+            parts={sub:size(path/sub) for sub in ("sessions","session/tool-results","memory","skills","agents","appearance/wallpapers") if (path/sub).exists()}
         except OSError:
             total,parts=None,{}
         entries.append(dict(key=name,path=str(path),size=total,parts=parts))

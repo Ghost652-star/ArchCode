@@ -1,3 +1,4 @@
+import { WallpaperLayer } from './components/WallpaperLayer'
 import {desktop,DesktopBar} from './Desktop'
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { api } from './api'
@@ -192,6 +193,7 @@ export default function App() {
       data-dragging={dragging || undefined}
       data-animating={animating || undefined}
     >
+      <WallpaperLayer dim={showFiles ? .35 : running ? .55 : items.length ? .75 : 1} />
       {toast && !permission && <button className={styles.toast} role="alert" onClick={() => setToast('')}>{toast}</button>}
       {(sidebarDrawer || filesDrawer) && <button className={styles.backdrop} aria-label="关闭面板" onClick={closeDrawers} />}
       <div className={styles.sidebarCol} data-drawer={sidebarDrawer || undefined}>

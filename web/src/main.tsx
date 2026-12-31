@@ -12,7 +12,9 @@ async function boot() {
   if ('__TAURI_INTERNALS__' in window) {
     const url = '/api/desktop/state'
     try {
-      const saved = await (await fetch(url)).json() as Record<string,string>
+      const response = await fetch(url)
+      if (!response.ok) throw Error()
+      const saved = await response.json() as Record<string,string>
       for (const [k,v] of Object.entries(saved)) if(k.startsWith('ac-')) localStorage.setItem(k,v)
       let last = JSON.stringify(saved)
       const save = () => {

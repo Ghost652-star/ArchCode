@@ -4,6 +4,16 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="icon" href="/archcode.png" type="image/png" />
+    <script>
+      try {
+        const root=document.documentElement
+        const mode=root.dataset.boot || localStorage.getItem('ac-theme')
+        root.dataset.theme=mode==='dark'||(mode!=='light' && matchMedia('(prefers-color-scheme: dark)').matches)?'dark':'light'
+        const skin=root.dataset.skin || JSON.parse(localStorage.getItem('ac-appearance')||'{}').skin
+        if (['midnight','graphite','aurora','forest'].includes(skin)) root.dataset.skin=skin
+      } catch {}
+    </script>
+    <style>html{background:var(--ac-bg-base,#fff)}html[data-theme=dark]{background:var(--ac-bg-base,#171b22)}</style>
     <title>ArchCode</title>
   </head>
   <body>

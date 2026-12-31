@@ -4,7 +4,7 @@
   flex: none;
   width: 100%; /* 宽度由外壳 grid 轨道决定(App 三栏) */
   height: 100%;
-  background: var(--ac-bg-sidebar);
+  background: var(--ac-surface-sidebar,var(--ac-bg-sidebar));
   min-height: 0;
 }
 
@@ -17,7 +17,7 @@
   flex: none;
   width: 56px;
   padding: 10px 4px;
-  background: var(--ac-bg-sidebar);
+  background: var(--ac-surface-sidebar,var(--ac-bg-sidebar));
   height: 100%;
 }
 

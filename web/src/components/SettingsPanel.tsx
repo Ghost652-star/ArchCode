@@ -3,7 +3,7 @@ import {desktop,DesktopPanel} from '../Desktop'
 import {HardDrive,Monitor,Activity,Info,BookOpen} from 'lucide-react'
 import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { Bot, Cable, Check, ChevronRight, Cpu, Palette, Puzzle, RefreshCw, ShieldCheck, Workflow, X } from 'lucide-react'
-import { accents, codeFonts, defaults, getAppearance, setAppearance, type Appearance } from '../appearance'
+import AppearanceSection from './AppearanceSection'
 import { api, jsonFetch } from '../api'
 import { groupHooks, validAddress, mcpEntry, validatePairs, type Transport, type Pair } from './settingsLogic'
 import styles from './SettingsPanel.module.css'
@@ -19,7 +19,7 @@ const SECTIONS = [
   { id: 'memory', label: '长期记忆', icon: BookOpen, desc: '管理跨会话保留的知识与偏好。更改将在下一次任务开始时生效。' },
   { id: 'hooks', label: 'Hooks', icon: Workflow, desc: '在指定事件发生时自动执行操作。' },
   { id: 'permissions', label: '权限', icon: ShieldCheck, desc: '选择当前会话执行操作时的确认方式。' },
-  { id: 'appearance', label: '外观', icon: Palette, group: '偏好', desc: '更改即时生效，保存在当前浏览器中。' },
+  { id: 'appearance', label: '外观', icon: Palette, group: '偏好', desc: '主题与背景可预览后应用，字体与交互即时保存。' },
   {id:'behavior',label:'桌面行为',icon:Monitor,desc:'窗口关闭方式与后台通知'},
   {id:'storage',label:'存储与数据',icon:HardDrive,desc:'各项目独立保存。迁移前请等待任务完成，并选择空目录。'},
   {id:'diagnostics',label:'诊断中心',icon:Activity,group:'系统',desc:'仅导出运行摘要与错误类别，不包含密钥和会话。'},
@@ -1598,70 +1598,5 @@ function HookEditForm({
         保存仅更新当前作用域的 hooks 列表。点击右上角的重载按钮使配置生效。
       </div>
     </div>
-  )
-}
-
-function AppearanceSection() {
-  const [prefs, setPrefs] = useState(getAppearance)
-  const [saved, setSaved] = useState(true)
-  function update(change: Partial<Appearance>) {
-    const next = { ...prefs, ...change }
-    setPrefs(next)
-    setSaved(setAppearance(next))
-  }
-
-  return (
-    <>
-      <div className={styles.themes}>
-        {([['light', '浅色'], ['dark', '深色'], ['system', '跟随系统']] as const).map(([id, name]) => (
-          <button key={id} aria-pressed={prefs.theme === id} onClick={() => update({ theme: id })}>
-            <span aria-hidden className={styles.preview} data-preview={id}>
-              <i /><i /><i />
-            </span>
-            <span>{name} {prefs.theme === id && <Check size={15} />}</span>
-          </button>
-        ))}
-      </div>
-      <div className={styles.prefRow}>
-        强调色
-        <div className={styles.swatches}>
-          {(Object.keys(accents) as Array<Appearance['accent']>).map(accent => (
-            <button key={accent} title={accents[accent][0]} aria-label={accents[accent][0]}
-              aria-pressed={prefs.accent === accent} style={{ background: accents[accent][2] }}
-              onClick={() => update({ accent })}>
-              {prefs.accent === accent && <Check size={14} strokeWidth={3} />}
-            </button>
-          ))}
-        </div>
-      </div>
-      {([['fontSize', '界面字号', [14, 15, 16, 17, 18]], ['codeSize', '代码字号', [12, 13, 14, 15, 16, 17, 18]]] as const).map(([key, label, sizes]) => (
-        <label key={key} className={styles.prefRow}>{label}
-          <select value={prefs[key]} onChange={e => update({ [key]: Number(e.target.value) })}>
-            {sizes.map(size => <option key={size} value={size}>{size} px</option>)}
-          </select>
-        </label>
-      ))}
-      <label className={styles.prefRow}>代码字体
-        <select value={prefs.codeFont} onChange={e => update({ codeFont: e.target.value as Appearance['codeFont'] })}>
-          {Object.entries(codeFonts).map(([key, name]) => <option key={key} value={key}>{name}</option>)}
-        </select>
-      </label>
-      <div className={styles.sample}><code><span>const</span> project = "ArchCode"</code></div>
-      <div className={styles.prefRow}>界面密度
-        <div className={styles.segment}>
-          {(['normal', 'compact'] as const).map(density => (
-            <button key={density} aria-pressed={prefs.density === density} onClick={() => update({ density })}>
-              {density === 'normal' ? '舒适' : '紧凑'}
-            </button>
-          ))}
-        </div>
-      </div>
-      <label className={styles.prefRow}>减少动态效果
-        <input type="checkbox" role="switch" checked={prefs.motion === 'reduced'}
-          onChange={e => update({ motion: e.target.checked ? 'reduced' : 'auto' })} />
-      </label>
-      {!saved && <div role="status" className={styles.errorText}>无法写入浏览器存储，本次更改仅在当前页面生效。</div>}
-      <button className={styles.reset} onClick={() => update(defaults)}>恢复默认外观</button>
-    </>
   )
 }

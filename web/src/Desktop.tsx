@@ -8,11 +8,11 @@ export const desktop=!!bridge
 export function native<T=unknown>(op:string,value=''){return bridge!.invoke('desktop',{op,value}) as Promise<T>}
 type Release={available?:boolean;version?:string;size?:number;phase?:string;notes?:string;bytes?:number;speed?:number}
 type Entry={key:string;path:string;size:number|null;parts:Record<string,number>}
-type Info={entries:Entry[];report:{os:string;version:string;uptime:number;workspaces:number;running:number;errors:string[]};path?:string;restart?:boolean}
+type Info={entries:Entry[];report:{os:string;version:string;uptime:number;workspaces:number;running:number;wallpapers?:number;wallpaper_bytes?:number;errors:string[]};path?:string;restart?:boolean}
 const store=(action='info',key='user',target='')=>jsonFetch<Info>('/api/desktop/storage',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,key,target})})
 const mb=(n=0)=>(n/1048576).toFixed(2)+' MB'
 const enabled=(k:string)=>localStorage.getItem('ac-'+k)!=='off'
-const names:Record<string,string>={install:'程序安装位置',user:'用户配置与记忆',logs:'运行日志',cache:'WebView 缓存',updates:'更新安装包',sessions:'会话',memory:'记忆','session/tool-results':'工具输出',skills:'技能',agents:'智能体'}
+const names:Record<string,string>={install:'程序安装位置',user:'用户配置与记忆',logs:'运行日志',cache:'WebView 缓存',updates:'更新安装包',sessions:'会话',memory:'记忆','session/tool-results':'工具输出',skills:'技能',agents:'智能体','appearance/wallpapers':'壁纸'}
 export function DesktopBar({busy,permission,failed,action}:{busy:boolean;permission:boolean;failed:boolean;action:(key:string)=>void}){
  const previous=useRef(false)
  useEffect(()=>{
@@ -124,6 +124,7 @@ export function DesktopPanel({section,workspace}:{section:string;workspace:strin
  </>}
  {section==='diagnostics'&&<>
    {data&&<section><strong>后端在线 · {data.report.os}</strong><p>已运行 {data.report.uptime} 秒 · {data.report.workspaces} 个工作区 · {data.report.running} 个会话运行中</p>
+   {data.report.wallpapers!=null&&<p>本地壁纸 {data.report.wallpapers} 张 · {mb(data.report.wallpaper_bytes??0)}</p>}
     <p>最近异常　{data.report.errors.join(' · ')||'无'}</p>
     <button onClick={()=>navigator.clipboard.writeText(JSON.stringify(data.report)).then(()=>tell('已复制'))}>复制摘要</button>
     <button onClick={()=>change('export')}>导出诊断包</button>

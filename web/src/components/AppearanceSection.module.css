@@ -1,0 +1,43 @@
+.editor { --edge:1px solid var(--ac-border-l2); font-size:var(--ac-font-size-secondary) }
+.tabs,.actions,.drop button,.actions button {display:flex;align-items:center;gap:6px}
+.tabs {border-bottom:var(--edge);gap:18px;margin-bottom:16px;flex-wrap:wrap}
+.tabs button {color:var(--ac-label-secondary);padding:8px 0;border-bottom:2px solid transparent}
+.tabs button[aria-pressed=true] {color:var(--ac-brand-ink);border-color:currentColor;font-weight:600}
+.body {border:none;padding:0;margin:0;min-width:0}
+.body h4 {margin:16px 0 8px;font-weight:550}
+.body small,.drop span {color:var(--ac-label-secondary);font-size:var(--ac-font-size-caption)}
+.cards {display:grid;grid-template-columns:repeat(auto-fit,minmax(84px,1fr));gap:8px;margin-bottom:12px}
+.cards button,.actions button,.drop button {background:var(--ac-bg-layer-1);border:var(--edge);padding:7px 12px;border-radius:10px;color:var(--ac-label-primary)}
+.cards button {padding:4px 4px 6px;border-radius:12px;font-size:var(--ac-font-size-caption)}
+.cards span,.tile img {display:block;width:100%;height:50px;border-radius:8px;margin-bottom:5px;object-fit:cover}
+.cards .palette {height:70px}
+.cards button[aria-pressed=true],.position button[aria-pressed=true] {color:var(--ac-brand-ink);border-color:currentColor;box-shadow:0 0 0 1px currentColor}
+.editor button:not(:disabled):hover {color:var(--ac-brand-ink);border-color:currentColor}
+.editor button:disabled {opacity:.55}
+.drop {isolation:isolate;position:relative;overflow:hidden;display:grid;place-items:center;align-content:center;gap:8px;text-align:center;background:var(--ac-bg-base);border:1px dashed var(--ac-border-l2);border-radius:16px;padding:24px 8px}
+.drop .art {position:absolute;inset:0;z-index:-1}
+.tile {position:relative;max-width:160px}
+.tile button:first-child {width:100%;padding:4px}
+.tile img {margin:0;height:70px}
+.tile button:last-child {position:absolute;right:6px;top:6px;padding:4px;display:flex}
+.position {display:grid;grid-template-columns:repeat(3,24px)}
+.position button {height:24px;border-radius:5px}
+.range {display:grid;grid-template-columns:6em 1fr 4em;align-items:center;gap:12px;padding:11px 0}
+.range input {width:100%;min-width:0;accent-color:var(--ac-brand-ink)}
+.range output {text-align:right;font-variant-numeric:tabular-nums}
+.actions {position:sticky;bottom:0;z-index:2;padding:12px 0;background:var(--ac-bg-layer-1);border-top:var(--edge);margin-top:26px;flex-wrap:wrap}
+.actions button:first-child {margin-right:auto}
+.actions button:last-child {background:var(--ac-brand-500);color:white}
+.actions button:last-child:not(:disabled):hover {filter:brightness(.94);color:white}
+dialog[open]:has(.actions[data-full]) {background:transparent;backdrop-filter:none}
+dialog:has(.actions[data-full]) > div {visibility:hidden;animation:none}
+.actions[data-full] {visibility:visible;position:fixed;bottom:24px;left:50%;transform:translateX(-50%);width:max-content;max-width:95vw;border:var(--edge);border-radius:16px;padding:9px;box-shadow:var(--ac-shadow-3)}
+
+
+.body {padding-bottom:16px}
+.drop {margin-top:12px}
+@media(max-width:640px){
+  .tabs{gap:10px}
+  .range{grid-template-columns:5.5em minmax(40px,1fr) 3.5em;gap:6px}
+  .actions button {padding:6px 8px}
+}

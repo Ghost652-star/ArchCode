@@ -1,0 +1,41 @@
+.ac-art { position:relative;overflow:hidden;pointer-events:none }
+.ac-art > div { position:absolute;inset:0;background-size:cover;background-repeat:no-repeat }
+.ac-wallpaper {
+  position:absolute; inset:0; z-index:-1; transition:opacity 320ms ease;
+  animation:ac-wall-in 240ms ease;
+}
+@keyframes ac-wall-in { from {opacity:0} }
+[data-motion=reduced] .ac-wallpaper { animation:none; transition:none }
+@media(prefers-reduced-motion:reduce){.ac-wallpaper {animation:none;transition:none}}
+:root[data-wallpaper=on] {
+  --ac-surface-sidebar:color-mix(in srgb,var(--ac-bg-sidebar),transparent calc(var(--ac-glass) * .8));
+  --ac-surface-header:color-mix(in srgb,var(--ac-bg-base),transparent calc(var(--ac-glass) * .67));
+  --ac-surface-overview:color-mix(in srgb,var(--ac-bg-panel),transparent calc(var(--ac-glass) * .67));
+  --ac-surface-file:color-mix(in srgb,var(--ac-bg-panel),transparent calc(var(--ac-glass) * .4));
+  --ac-surface-composer:color-mix(in srgb,var(--ac-bg-layer-1),transparent calc(var(--ac-glass) * .27));
+  --ac-bg-menu:var(--ac-bg-layer-1);
+}
+:root[data-skin=midnight] {--ac-tint:#f1f6ff;--ac-night:#101b32;--ac-rail:#0a1226}
+:root[data-skin=graphite] {--ac-tint:#f7f7f7;--ac-night:#1d1e21;--ac-rail:#141518}
+:root[data-skin=aurora] {--ac-tint:#f7f5ff;--ac-night:#201e36;--ac-rail:#17162b}
+:root[data-skin=forest] {--ac-tint:#f3f9f5;--ac-night:#132620;--ac-rail:#0f1e19}
+:root[data-skin]:not([data-skin=classic]) {
+  --ac-bg-base:var(--ac-tint);
+  --ac-bg-sidebar:color-mix(in srgb,var(--ac-tint),var(--ac-night) 5%);
+  --ac-bg-layer-1:color-mix(in srgb,var(--ac-tint),white 55%);
+  --ac-bg-panel:color-mix(in srgb,var(--ac-tint),var(--ac-night) 3%);
+  --ac-bg-layer-2:color-mix(in srgb,var(--ac-tint),var(--ac-night) 7%);
+  --ac-bg-layer-3:color-mix(in srgb,var(--ac-tint),var(--ac-night) 11%);
+}
+:root[data-theme=dark][data-skin]:not([data-skin=classic]) {
+  --ac-bg-base:var(--ac-night);
+  --ac-bg-sidebar:var(--ac-rail);
+  --ac-bg-layer-1:color-mix(in srgb,var(--ac-night),white 5%);
+  --ac-bg-panel:color-mix(in srgb,var(--ac-night),white 3%);
+  --ac-bg-layer-2:color-mix(in srgb,var(--ac-night),white 9%);
+  --ac-bg-layer-3:color-mix(in srgb,var(--ac-night),white 13%);
+}
+/* Keep secondary text legible on photographs. */
+:root[data-wallpaper=on][data-theme=light] {--ac-label-secondary:#273142;--ac-label-tertiary:#374151;--ac-label-caption:#374151}
+:root[data-wallpaper=on][data-theme=dark] {--ac-label-secondary:#e1e6ef;--ac-label-tertiary:#d1d8e5;--ac-label-caption:#d1d8e5}
+:root[data-wallpaper=on] .ac-wallpaper::after {content:"";position:absolute;inset:0;background:var(--ac-bg-base);opacity:var(--ac-guard,.35)}

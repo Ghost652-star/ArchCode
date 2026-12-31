@@ -20,6 +20,8 @@ def main():
     from archcode.paths import application_data_dir
     from archcode.config import load_config
 
+    from archcode.webui.server import _DIST
+    import wallpapers
     root = application_data_dir()
     config = root / "config.yaml"
     if not config.exists():
@@ -69,6 +71,26 @@ def main():
                 return await JSONResponse(
                     {"detail": "数据目录正在迁移或即将重启"}, 409,
                 )(scope, receive, send)
+            if req.url.path == "/" and req.method == "GET" and (_DIST / "index.html").exists():
+                html = (_DIST / "index.html").read_text("utf8")
+                try:
+                    saved = json.loads(state.read_bytes())
+                    mode = saved.get("ac-theme")
+                    skin = json.loads(saved.get("ac-appearance", "{}")).get("skin")
+                    if mode in ("light", "dark", "system") and isinstance(mode, str):
+                        html = html.replace("<html ", f'<html data-boot="{mode}" ', 1)
+                    if skin in ("classic", "midnight", "graphite", "aurora", "forest"):
+                        html = html.replace("<html ", f'<html data-skin="{skin}" ', 1)
+                except (OSError, ValueError, TypeError, AttributeError):
+                    pass
+                return await Response(html, media_type="text/html", headers={"Cache-Control":"no-store"})(scope, receive, send)
+            if req.url.path.startswith(wallpapers.PREFIX):
+                active_writes += int(mutating)
+                try:
+                    response = await wallpapers.handle(req, root)
+                    return await response(scope, receive, send)
+                finally:
+                    active_writes -= int(mutating)
             if req.url.path == "/api/desktop/state":
                 if req.method == "POST":
                     body = await req.body()

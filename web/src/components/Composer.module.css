@@ -5,7 +5,7 @@
   padding: 11px 11px 9px;
   border: 0.5px solid var(--ac-border-l2);
   border-radius: var(--ac-radius-3xl);
-  background: var(--ac-bg-layer-1);
+  background: var(--ac-surface-composer,var(--ac-bg-layer-1));
   box-shadow: var(--ac-shadow-1);
   transition: border-color var(--ac-dur-fast) var(--ac-ease-out),
     box-shadow var(--ac-dur-fast) var(--ac-ease-out);
