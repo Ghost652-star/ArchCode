@@ -1,6 +1,6 @@
 # ArchCode
 
-**[Download for Windows x64 · v0.3.5](https://github.com/Ghost652-star/ArchCode/releases/download/v0.3.5/ArchCode-0.3.5-windows-x64-setup.exe)** · [Release notes and SHA256 checksums](https://github.com/Ghost652-star/ArchCode/releases/tag/v0.3.5)
+**[Download for Windows x64 · v0.3.6](https://github.com/Ghost652-star/ArchCode/releases/download/v0.3.6/ArchCode-0.3.6-windows-x64-setup.exe)** · [Release notes and SHA256 checksums](https://github.com/Ghost652-star/ArchCode/releases/tag/v0.3.6)
 
 [简体中文](README.md) · [Windows releases](https://github.com/Ghost652-star/ArchCode/releases) · [Technical reference in Chinese](REFERENCE.md)
 
@@ -50,15 +50,13 @@ Project sessions and local settings live in each workspace’s `.archcode/` by d
 
 ### Themes and wallpapers
 
-> Available in the current source. The Windows v0.3.5 installer does not include these options. Wallpapers are off by default.
+> Wallpapers are off by default.
 
 Open **Settings → Appearance** to choose one of five skins. Pick a gradient or drop in a PNG, JPEG, or static WebP image. Preview the full workspace and select **Apply** to save. Automatic dimming fades the background during conversations, tool runs, and file review. Switching skins preserves your typography and layout density.
 
 The Web app stores images in the current browser profile for this site. The desktop app stores them in your chosen user data directory. [View the appearance settings](assets/screenshots/appearance.png).
 
 ## Coding Workflow and Runtime Management
-
-> Available in the current source. The Windows v0.3.5 installer does not include these features yet.
 
 - **Code references**: select consecutive lines in file previews, Git diffs, or assistant code blocks and choose "Quote into chat" (up to 10 snippets / 32,000 characters). References stay with the draft; in history you can expand the original text, see the source file and line range, and choose "Locate source file" to highlight those lines (diff old sides and assistant code blocks keep the quoted text only).
 - **Message search**: `Ctrl+K` searches visible conversation text, opens read-only original messages with keyword highlights, and jumps between matches. The workspace-local index builds in a background thread and can be rebuilt from Settings → Operations.

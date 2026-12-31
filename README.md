@@ -1,6 +1,6 @@
 # ArchCode
 
-**[下载 Windows x64 安装包 · v0.3.5](https://github.com/Ghost652-star/ArchCode/releases/download/v0.3.5/ArchCode-0.3.5-windows-x64-setup.exe)** · [发行说明与 SHA256 校验文件](https://github.com/Ghost652-star/ArchCode/releases/tag/v0.3.5)
+**[下载 Windows x64 安装包 · v0.3.6](https://github.com/Ghost652-star/ArchCode/releases/download/v0.3.6/ArchCode-0.3.6-windows-x64-setup.exe)** · [发行说明与 SHA256 校验文件](https://github.com/Ghost652-star/ArchCode/releases/tag/v0.3.6)
 
 [English](README.en.md) · [Windows 桌面版](#windows-桌面版) · [源码运行](#源码运行) · [架构](#架构) · [配置手册](REFERENCE.md#配置)
 
@@ -106,7 +106,7 @@ uv run archcode -w "../my-project" -p "请找出项目入口和测试命令，�
 
 ### 自定义主题与壁纸
 
-> 以下功能已在当前源码中提供，Windows v0.3.5 安装包尚未包含。壁纸默认关闭。
+> 壁纸默认关闭。
 
 1. 打开「设置 → 外观 → 主题与颜色」，从经典、午夜、石墨、极光和松林中选择皮肤，搭配深浅模式和强调色。
 2. 在「背景壁纸」中选择六款渐变之一，或拖入本地 PNG、JPEG、静态 WebP 图片。竖图可以试试「模糊填充」，用九宫格调整主体位置。
@@ -122,8 +122,6 @@ uv run archcode -w "../my-project" -p "请找出项目入口和测试命令，�
 </details>
 
 ## 编码交互与运行管理
-
-> 以下功能已在当前源码中提供，Windows v0.3.5 安装包尚未包含。
 
 - **代码引用**：在文件预览、Git 差异和助手代码块中选中连续行，点击悬浮栏「引用到对话」即可随问题发送（最多 10 段、共 32,000 字符）；引用随草稿保留，历史消息中可展开原文，查看来源文件、行号并点击「定位原文件」高亮对应行（Diff 旧版与助手代码块仅保留原文）。
 - **历史消息检索**：`Ctrl+K` 搜索会话正文，命中项打开只读原文并高亮关键词，可上一处/下一处跳转；索引在后台建立，损坏或迁移后可在「设置 → 运行管理」重建。

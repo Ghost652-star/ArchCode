@@ -17,7 +17,7 @@ START = time.monotonic()
 LOCK = asyncio.Lock()
 USER_FILES = {"appearance","config.yaml","config.yaml.bak","AGENTS.md","agents","skills","memory",
               "storage.json","ui-state.json","window.json","updates","logs"}
-VERSION = "0.3.5"
+VERSION = "0.3.6"
 
 
 def size(folder):
