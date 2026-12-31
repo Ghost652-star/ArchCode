@@ -40,8 +40,11 @@ export function TurnControls({id,running,draft,setDraft,clips,change,error}:Prop
   useEffect(()=>{
     function select(){
       const clip=selected()
-      const rect=window.getSelection()?.getRangeAt(0).getBoundingClientRect()
-      if(clip && rect) setPick({clip,x:Math.max(8,Math.min(innerWidth-205,rect.left)),y:Math.max(8,rect.top-44)})
+      if(!clip){ setPick(undefined); return }
+      const sel=window.getSelection()
+      if(!sel?.rangeCount) return
+      const rect=sel.getRangeAt(0).getBoundingClientRect()
+      setPick({clip,x:Math.max(8,Math.min(innerWidth-205,rect.left)),y:Math.max(8,rect.top-44)})
     }
     function clear(){setPick(undefined)}
     document.addEventListener('pointerup',select)
