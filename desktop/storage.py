@@ -87,6 +87,12 @@ def operate(root, projects, busy, body):
     if action=="move":
         if busy or key in ("install","updates"):
             raise ValueError("请先等待所有任务结束")
+        try:
+            from archcode.skills import env_coord as _env_coord
+            if _env_coord.has_busy_resources_for_migration(key):
+                raise ValueError("技能运行环境正在安装、重建或使用中，请等待任务结束后再迁移")
+        except ImportError:
+            pass
         raw=Path(body["target"])
         if not raw.is_absolute() or not raw.is_dir():
             raise ValueError("请选择有效的空目录")
@@ -181,6 +187,13 @@ async def handle(root, body, *, active_writes=None):
         if reg.writes_frozen and body.get("action") in ("move", "clean", "export", "models"):
             return JSONResponse({"detail": "数据目录已迁移，请重启应用"}, 409)
         busy = reg.busy_count() + (active_writes() if active_writes is not None else 0)
+        if moving:
+            try:
+                from archcode.skills import env_coord as _env_coord
+                if any(_env_coord.has_busy_resources_for_migration(p) for p in reg.workspace_paths()):
+                    busy += 1
+            except Exception:
+                busy += 1
         if moving and not busy:
             reg.writes_frozen = True
         moved = False

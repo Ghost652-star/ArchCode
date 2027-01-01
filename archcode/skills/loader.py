@@ -116,16 +116,53 @@ class SkillLoader:
     # ── 扫描 ────────────────────────────────────────────────────────
 
     def scan(self) -> dict[str, SkillManifest]:
+        from archcode.skills.state import state_lock
+        with state_lock:
+            return self._scan()
+
+    def refresh_if_changed(self) -> None:
+        from archcode.skills.state import state_version
+        if getattr(self, "_pending_scan", False) or state_version(self._work_dir) != self._state_version:
+            self.scan()
+            self._pending_scan = False
+
+    def _scan(self) -> dict[str, SkillManifest]:
+        from archcode.skills.state import read_disabled, state_version
+
+        version = state_version(self._work_dir)
+
         self.diagnostics = []
         fresh: dict[str, SkillManifest] = {}
         seen: set[str] = set()
+        project = read_disabled(self._work_dir, "project") if self._work_dir else set()
+        user = read_disabled(self._work_dir, "user")
+        self.winners = {}
+
+        def blocked(m):
+            return m.name in project or (m.source == "user" and (m.name in user or f"user:{m.name}" in project))
+
         for source, directory in self._layer_dirs():
             if not directory.is_dir():
                 continue
-            # 单文件 Skill:顶层 *.md
-            for path in sorted(directory.glob("*.md")):
-                manifest = self._parse_file(path, source)
+            candidates: list[tuple[Path, Path | None]] = [
+                (p, None) for p in sorted(directory.glob("*.md"))
+            ]
+            candidates += [
+                (sd / "SKILL.md", sd)
+                for sd in sorted(p for p in directory.iterdir() if p.is_dir() and not p.name.startswith(".importing-"))
+                if (sd / "SKILL.md").is_file()
+            ]
+            for path, skill_dir in candidates:
+                manifest = self._parse_file(path, source, skill_dir=skill_dir)
                 if manifest is None:
+                    continue
+                self.winners.setdefault(manifest.name, manifest)
+                if blocked(manifest):
+                    # 占位 seen：禁用高优先级项时绝不回退到同名低优先级技能
+                    seen.add(manifest.name)
+                    self.diagnostics.append(
+                        f"[skills] '{manifest.name}' 已禁用，未加载: {path}"
+                    )
                     continue
                 if manifest.name in seen:
                     self.diagnostics.append(
@@ -134,26 +171,11 @@ class SkillLoader:
                     continue
                 seen.add(manifest.name)
                 fresh[manifest.name] = manifest
-            # 目录型 Skill:含 SKILL.md 的子目录(0.5)
-            for skill_dir in sorted(p for p in directory.iterdir() if p.is_dir()):
-                skill_md = skill_dir / "SKILL.md"
-                if not skill_md.is_file():
-                    continue
-                manifest = self._parse_file(skill_md, source, skill_dir=skill_dir)
-                if manifest is None:
-                    continue
-                if manifest.name in seen:
-                    self.diagnostics.append(
-                        f"[skills] '{manifest.name}' 的 {source} 版本被更高优先级版本遮蔽,未加载: {skill_md}"
-                    )
-                    continue
-                seen.add(manifest.name)
-                fresh[manifest.name] = manifest
 
         # 失败兜底:文件存在但解析失败(编辑中的半成品)→ 沿用上次成功版本;
-        # 文件被删除 → 显式移除,不沿用。
+        # 文件被删除 → 显式移除,不沿用。禁用项不兜底恢复。
         for name, old in self._last_good.items():
-            if name in fresh:
+            if name in seen or blocked(old):
                 continue
             if old.path.is_file():
                 fresh[name] = old
@@ -161,7 +183,11 @@ class SkillLoader:
                     f"[skills] '{name}' 解析失败,已沿用上次成功版本: {old.path}"
                 )
 
-        self._last_good.update(fresh)
+        for key in list(self._last_good_bodies):
+            if key not in fresh or self._last_good.get(key) != fresh[key]:
+                self._last_good_bodies.pop(key)
+        self._last_good = fresh.copy()
+        self._state_version = version
         self._manifests = fresh
         return self._manifests
 
@@ -210,6 +236,26 @@ class SkillLoader:
             )
             return None
 
+        raw_types = meta.get("file_types", meta.get("extensions"))
+        if isinstance(raw_types, str):
+            raw_types = [part.strip() for part in raw_types.split(",")]
+        file_types: list[str] = []
+        if isinstance(raw_types, list):
+            for item in raw_types:
+                ext = str(item).strip().lower().lstrip(".")
+                if ext and re.fullmatch(r"[a-z0-9]{1,16}", ext) and ext not in file_types:
+                    file_types.append(ext)
+
+        raw_requires = meta.get("requires", meta.get("dependencies"))
+        if isinstance(raw_requires, str):
+            raw_requires = [part.strip() for part in raw_requires.split(",")]
+        requires: list[str] = []
+        if isinstance(raw_requires, list):
+            for item in raw_requires:
+                mod = str(item).strip()
+                if mod and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", mod) and mod not in requires:
+                    requires.append(mod)
+
         return SkillManifest(
             name=name,
             mode=mode,
@@ -221,6 +267,8 @@ class SkillLoader:
             allowed_tools=_parse_allowed_tools(meta),
             is_directory=skill_dir is not None,
             skill_dir=skill_dir,
+            file_types=tuple(file_types),
+            requires=tuple(requires),
         )
 
     # ── 查询 ────────────────────────────────────────────────────────

@@ -20,6 +20,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from archcode.paths import project_data_dir
+from archcode.skills.runtime_env import begin_command_env_usage, current_agent_ctx, end_command_env_usage
 
 log = logging.getLogger(__name__)
 
@@ -328,7 +329,10 @@ class CommandTaskManager:
             raise RuntimeError(f"无法创建任务日志：{exc}") from exc
         windows = os.name == "nt"
         shell_cmd = ("set /p _ARCHCODE_START=>nul & " if windows else "") + command
+        usage_keys = []
+        proc = None
         try:
+            usage_keys = begin_command_env_usage(current_agent_ctx.get(), cwd or self.work_dir)
             proc = await asyncio.create_subprocess_shell(
                 shell_cmd,
                 cwd=cwd or str(self.work_dir),
@@ -337,7 +341,15 @@ class CommandTaskManager:
                 stderr=asyncio.subprocess.PIPE,
                 start_new_session=not windows,
             )
+        except asyncio.CancelledError:
+            end_command_env_usage(usage_keys)
+            rec.status = "cancelled"
+            rec.ended_at = _now_ms()
+            rec.stop_reason = "cancelled_by_user"
+            self._save(rec)
+            raise
         except Exception as exc:
+            end_command_env_usage(usage_keys)
             rec.status = "failed"
             rec.ended_at = _now_ms()
             rec.stop_reason = "spawn_failed"
@@ -357,8 +369,22 @@ class CommandTaskManager:
                 proc.stdin.write(b"1\r\n")
                 await proc.stdin.drain()
                 proc.stdin.close()
+            except asyncio.CancelledError:
+                try:
+                    await _kill_tree(proc, job)
+                finally:
+                    end_command_env_usage(usage_keys, proc)
+                    if job is not None:
+                        job.Close()
+                    rec.status = "cancelled" if proc.returncode is not None else "outcome_unknown"
+                    rec.ended_at = _now_ms()
+                    rec.stop_reason = "cancelled_by_user"
+                    self._save(rec)
+                raise
             except Exception:
                 pass
+        if usage_keys:
+            self.__dict__.setdefault("_env_usage_keys", {})[task_id] = usage_keys
         rec.status = "running"
         rec.pid = proc.pid
         self._save(rec)
@@ -491,6 +517,9 @@ class CommandTaskManager:
             reason = "runner_error"
             exit_code = proc.returncode
         finally:
+            keys = getattr(self, "_env_usage_keys", {}).pop(task_id, None)
+            if keys:
+                end_command_env_usage(keys, proc)
             for task in pumps:
                 if not task.done():
                     task.cancel()

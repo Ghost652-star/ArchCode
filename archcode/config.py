@@ -56,6 +56,7 @@ class MCPServerConfig:
     env: dict[str, str] = field(default_factory=dict)
     url: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
+    enabled: bool = True
 
     @property
     def is_stdio(self) -> bool:
@@ -222,6 +223,7 @@ def _parse_mcp_server(raw: dict) -> MCPServerConfig:
         env=dict(env),
         url=raw.get("url"),
         headers=dict(headers),
+        enabled=bool(raw.get("enabled", True)),
     )
 
 

@@ -160,6 +160,18 @@ class MCPClient:
         result = await self._session.list_tools()
         return list(result.tools)
 
+    async def ping(self, timeout: float = 4.0) -> bool:
+        """显式刷新时的活性探测；失败标记离线（由持有任务负责最终清理）。"""
+        if not self._alive or self._session is None:
+            self._alive = False
+            return False
+        try:
+            await asyncio.wait_for(self._session.send_ping(), timeout=timeout)
+            return True
+        except Exception:
+            self._alive = False
+            return False
+
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> Any:
         """调用 MCP 工具,返回 CallToolResult。"""
         assert self._session is not None

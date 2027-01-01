@@ -31,6 +31,8 @@ export default function App() {
   const [palette, setPalette] = useState<string | null>(null)
   const [section, setSection] = useState('models')
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [skillContext, setSkillContext] = useState<{ attachmentId: string; name: string; ext: string } | null>(null)
+  const settingsTriggerRef = useRef<HTMLElement | null>(null)
   const [reloadVersion, setReloadVersion] = useState(0)
   const [toast, setToast] = useState('')
   const notify = useCallback((message: string) => setToast(message), [])
@@ -137,9 +139,24 @@ export default function App() {
     return chat.open(ws, id)
   }
   function openSettingsPage(id: string) {
+    settingsTriggerRef.current = document.activeElement as HTMLElement | null
+    setSkillContext(null)
     setSection(id)
     closeDrawers()
     setSettingsOpen(true)
+  }
+  function openSkillContext(ctx: { attachmentId: string; name: string; ext: string }) {
+    settingsTriggerRef.current = document.activeElement as HTMLElement | null
+    setSkillContext(ctx)
+    setSection('skills')
+    closeDrawers()
+    setSettingsOpen(true)
+  }
+  function closeSettingsView() {
+    setSettingsOpen(false)
+    reload()
+    const prev = settingsTriggerRef.current
+    window.setTimeout(() => { if (prev?.isConnected) prev.focus({ preventScroll: true }) }, 0)
   }
   const [setup, setSetup] = useState(false)
   useEffect(() => {
@@ -206,9 +223,10 @@ export default function App() {
     }}/>}
     <div
       className={styles.frame}
-      style={{ gridTemplateColumns,height:desktop?"calc(100% - 34px)":undefined }}
+      style={{ gridTemplateColumns, height: desktop ? 'calc(100% - 34px)' : undefined, display: settingsOpen ? 'none' : undefined }}
       data-dragging={dragging || undefined}
       data-animating={animating || undefined}
+      aria-hidden={settingsOpen || undefined}
     >
       <WallpaperLayer dim={showFiles ? .35 : running ? .55 : items.length ? .75 : 1} />
       {toast && !permission && <button className={styles.toast} role="alert" onClick={() => setToast('')}>{toast}</button>}
@@ -412,6 +430,7 @@ export default function App() {
                 chat.update()
               }}
               onOpenSettings={openSettings}
+              onManageSkillForAttachment={openSkillContext}
             />}
             {isEmpty && session && <div className={styles.suggestions}>
               {suggestions.map(({ icon: Icon, name, prompt }) => <button key={name}
@@ -460,8 +479,6 @@ export default function App() {
           onEnd={onDragEnd}
         />
       )}
-      {modalPermission && <Suspense fallback={<div className={styles.toast} role="status">正在加载权限请求…</div>}><PermissionDialog key={modalPermission.requestId} permission={modalPermission} notification={toast} submitting={session.submitting}
-        onAnswer={body => chat.answer(session, modalPermission.requestId, body)} /></Suspense>}
       {palette !== null && !permission && (
         <Suspense fallback={<div className={styles.toast} role="status">正在加载命令面板…</div>}>
           <CommandPalette onOverview={showOverview} initialQuery={palette} onClose={() => setPalette(null)}
@@ -488,18 +505,32 @@ export default function App() {
         <button style={{padding:10,background:'#3366dc',color:'white',borderRadius:8}} onClick={()=>{dismissSetup();openSettings()}}>配置模型</button>
         <button style={{padding:10}} onClick={dismissSetup}>稍后设置</button>
       </dialog>}
-      {settingsOpen && (
+    </div>
+    {settingsOpen && (
+      <div style={{ position: 'fixed', left: 0, right: 0, bottom: 0, top: desktop ? 34 : 0, zIndex: 70, background: 'var(--ac-bg-base)' }}>
         <Suspense fallback={<div className={styles.toast} role="status">正在加载设置…</div>}>
           <SettingsPanel initialSection={section}
             key={openWs}
             onReload={reload}
-            onClose={() => { setSettingsOpen(false); reload() }}
+            onClose={closeSettingsView}
             workspace={activeWorkspace}
             sessionId={openId}
+            attachmentContext={skillContext}
+            onUseCommand={command => {
+              if (session) {
+                const cur = session.draft ?? ''
+                const next = !cur.trim() ? command : cur.includes(command.trim()) ? cur : command + cur
+                session.setDraft(next)
+                chat.update()
+              }
+            }}
           />
         </Suspense>
-      )}
-    </div></>
+      </div>
+    )}
+    {modalPermission && <Suspense fallback={<div className={styles.toast} role="status">正在加载权限请求…</div>}><PermissionDialog key={modalPermission.requestId} permission={modalPermission} notification={toast} submitting={session.submitting}
+      onAnswer={body => chat.answer(session, modalPermission.requestId, body)} /></Suspense>}
+    </>
   )
 }
 

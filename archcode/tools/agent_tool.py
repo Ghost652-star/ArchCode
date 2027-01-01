@@ -532,6 +532,7 @@ class AgentTool(Tool):
                 max_iterations=definition.max_turns,
                 clone_replacement_state=fork_mode,  # §5.2:fork 克隆父状态保 cache 前缀
                 work_dir=sandbox_root,
+                skill_env_owner_root=(str(parent._work_dir) if (wt is not None and getattr(parent, '_work_dir', None)) else None),
             )
             if plan_child:
                 sub_agent._plan_mode = True
@@ -677,6 +678,7 @@ class AgentTool(Tool):
             max_iterations=definition.max_turns,
             clone_replacement_state=fork_style,  # §5.2:fork 克隆父状态保 cache 前缀
             work_dir=sandbox_root,
+            skill_env_owner_root=(str(parent._work_dir) if (wt is not None and getattr(parent, '_work_dir', None)) else None),
         )
         sub_agent.is_fork = fork_style          # 防递归兜底标记(§5.5)
         sub_agent.parent_id = getattr(parent, "parent_id", None)
@@ -832,10 +834,12 @@ class AgentTool(Tool):
         max_iterations: int,
         clone_replacement_state: bool,
         work_dir: Any = None,
+        skill_env_owner_root: str | None = None,
     ) -> Any:
         from archcode.runtime import build_child_agent
 
         return build_child_agent(
             parent, client, system_prompt, registry, checker, max_iterations,
             inherit_tool_history=clone_replacement_state, work_dir=work_dir,
+            skill_env_owner_root=skill_env_owner_root,
         )

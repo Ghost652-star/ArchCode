@@ -3,7 +3,7 @@ import { Plus, ShieldCheck, ChevronDown, ArrowUp, ListPlus, ChartNoAxesColumn } 
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { TurnControls } from './TurnControls'
 import type { Clip, HistoryRef } from '../state/sessionState'
-import { api } from '../api'
+import { api, type AttachmentSkillMatch } from '../api'
 import { fmtInt, fmtPercent, fmtTokens } from '../format'
 import type { ContextInfo, UsageTotal } from '../types'
 import ContextMeter from './ContextMeter'
@@ -41,6 +41,7 @@ interface Props {
   onModeChange: (mode: string) => void
   onExitPlan?: () => void
   onOpenSettings: () => void
+  onManageSkillForAttachment?: (ctx: { attachmentId: string; name: string; ext: string }) => void
 }
 
 interface MenuEntry {
@@ -77,6 +78,7 @@ export default function Composer({
   onExitPlan,
   onOpenSettings,
   onContext,
+  onManageSkillForAttachment,
 }: Props) {
   const [popup, setPopup] = useState<'menu' | 'at' | 'mode' | 'model' | 'usage' | null>(null)
   const [selected, setSelected] = useState(0)
@@ -94,6 +96,46 @@ export default function Composer({
   const [skills, setSkills] = useState<Array<{ name: string; description: string }>>([])
   const editorRef = useRef<HTMLTextAreaElement>(null)
   const rootRef = useRef<HTMLDivElement>(null)
+  const [skillHints, setSkillHints] = useState<Record<string, AttachmentSkillMatch>>({})
+  const [expandedAtt, setExpandedAtt] = useState<string | null>(null)
+  const [lastSkillManage, setLastSkillManage] = useState<{ attachmentId: string; name: string; ext: string } | null>(null)
+
+  const fileAttachments = (mediaSession?.attachments ?? []).filter(a => a.kind !== 'image')
+  const attKey = fileAttachments.map(a => a.id + ':' + a.name).join(',')
+  useEffect(() => {
+    if (!workspace || !attKey) { setSkillHints({}); return }
+    const c = new AbortController()
+    const targets = (mediaSession?.attachments ?? []).filter(a => a.kind !== 'image')
+    Promise.all(targets.map(async a => {
+      const ext = a.name.split('.').pop()?.toLowerCase() || ''
+      const r = await api.skillAttachmentMatch(workspace, ext, a.id, sessionId, c.signal)
+      return [a.id, r] as const
+    })).then(entries => {
+      if (!c.signal.aborted) setSkillHints(Object.fromEntries(entries))
+    }).catch(() => {})
+    return () => c.abort()
+  }, [workspace, attKey, reloadVersion, sessionId])
+
+  const refreshOneAttachment = async (id: string) => {
+    const a = fileAttachments.find(x => x.id === id)
+    if (!a || !workspace) return
+    const ext = a.name.split('.').pop()?.toLowerCase() || ''
+    const r = await api.skillAttachmentMatch(workspace, ext, a.id, sessionId)
+    setSkillHints(prev => ({ ...prev, [id]: r }))
+  }
+
+  const doSessionChoice = async (id: string, action: 'plain' | 'choose' | 'clear', skillId?: string) => {
+    if (!sessionId || sessionId.startsWith('draft-')) {
+      onError('发送首条消息后可为当前会话固定本次选择；当前已重新预检')
+      return
+    }
+    try {
+      await api.sessionSkillChoice(sessionId, { attachment_id: id, action, ...(skillId ? { skill_id: skillId } : {}) })
+      await refreshOneAttachment(id)
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e))
+    }
+  }
 
   useEffect(() => {
     setSkills([])
@@ -267,6 +309,83 @@ export default function Composer({
       if (e.key === 'Escape' && !e.nativeEvent.isComposing) setPopup(null)
     }}>
       {media.view}
+      {fileAttachments.length > 0 && (
+        <div className="attachmentSkillHints" style={{ padding: '2px 2px 6px', display: 'flex', flexDirection: 'column', gap: 4 }}>
+          {fileAttachments.map(a => {
+            const ext = a.name.split('.').pop()?.toLowerCase() || ''
+            const hint = skillHints[a.id]
+            const isOpen = expandedAtt === a.id
+            const kindLabel = (k: string) => k === 'binding' ? '项目绑定' : k === 'explicit' ? '明确声明' : k === 'choice' ? '本次指定' : '描述弱匹配'
+            return (
+              <div key={a.id} style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <div data-testid={`attachment-skill-row-${a.id}`} style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, flexWrap: 'wrap', color: 'var(--ac-label-tertiary)' }}>
+                  <span style={{ fontWeight: 500, color: 'var(--ac-label-secondary)', maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{a.name}</span>
+                  <span data-testid={`attachment-skill-status-${a.id}`} data-status={hint?.status ?? 'loading'}
+                    style={{ color: hint?.status === 'available' ? 'var(--ac-state-success)' : hint?.status === 'unknown' || !hint ? 'var(--ac-label-tertiary)' : 'var(--ac-state-warn)' }}>
+                    {hint ? hint.detail : '正在检查技能关联…'}
+                  </span>
+                  {hint && (
+                    <button type="button" data-testid={`attachment-skill-detail-toggle-${a.id}`} aria-expanded={isOpen}
+                      style={{ color: 'var(--ac-brand-ink)', background: 'none', border: 0, cursor: 'pointer', fontSize: 12, padding: '1px 4px' }}
+                      onClick={() => setExpandedAtt(isOpen ? null : a.id)}>
+                      {isOpen ? '收起' : '详情'}
+                    </button>
+                  )}
+                  {onManageSkillForAttachment && (
+                    <button type="button" data-testid={`attachment-skill-manage-${a.id}`} style={{ color: 'var(--ac-brand-ink)', background: 'none', border: 0, cursor: 'pointer', fontSize: 12, padding: '1px 4px' }}
+                      onClick={() => {
+                        const ctx = { attachmentId: a.id, name: a.name, ext }
+                        setLastSkillManage(ctx)
+                        onManageSkillForAttachment(ctx)
+                      }}>
+                      {hint?.status === 'available' ? '查看技能' : '管理技能'}
+                    </button>
+                  )}
+                </div>
+                {isOpen && hint && (
+                  <div data-testid={`attachment-skill-detail-${a.id}`} style={{ marginLeft: 4, padding: '8px 10px', borderRadius: 8, background: 'var(--ac-bg-layer-2)', fontSize: 12, color: 'var(--ac-label-secondary)', display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div>匹配方式：{hint.match_kind ? kindLabel(hint.match_kind) : '无'} · 仅依据技能声明/元数据关联，不代表文件内容一定可读。</div>
+                    {hint.env?.interpreter && <div>核验解释器：<code style={{ fontSize: 11 }}>{hint.env.interpreter}</code>（{hint.env.target === 'project_skill_env' ? '项目隔离环境' : 'PATH 默认解释器'}）</div>}
+                    {(hint.candidates || []).slice(0, 6).map(c => (
+                      <div key={c.skill_id} style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                        <strong>{c.name}</strong>
+                        <span style={{ fontSize: 11, color: 'var(--ac-label-tertiary)' }}>{sourceShort(c.source)} · {kindLabel(c.match_kind)}{c.enabled ? '' : ' · 已禁用'}</span>
+                        <span style={{ fontSize: 11, flex: 1, minWidth: 120, color: 'var(--ac-label-tertiary)' }}>{c.reason_text}</span>
+                        {sessionId && !sessionId.startsWith('draft-') && (
+                          <button type="button" data-testid={`choose-skill-once-${c.skill_id}`} disabled={!c.enabled} style={{ color: 'var(--ac-brand-ink)', background: 'none', border: 0, cursor: 'pointer', fontSize: 12 }}
+                            onClick={() => void doSessionChoice(a.id, 'choose', c.skill_id)}>仅本次选择</button>
+                        )}
+                      </div>
+                    ))}
+                    {sessionId && !sessionId.startsWith('draft-') && (
+                      <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', marginTop: 2 }}>
+                        <button type="button" style={{ color: 'var(--ac-brand-ink)', background: 'none', border: 0, cursor: 'pointer', fontSize: 12, padding: 0 }}
+                          onClick={() => void doSessionChoice(a.id, 'plain')}>按普通文件发送</button>
+                        {hint.session_choice && (
+                          <button type="button" style={{ color: 'var(--ac-brand-ink)', background: 'none', border: 0, cursor: 'pointer', fontSize: 12, padding: 0 }}
+                            onClick={() => void doSessionChoice(a.id, 'clear')}>清除会话选择</button>
+                        )}
+                        {onManageSkillForAttachment && (
+                          <button type="button" style={{ color: 'var(--ac-brand-ink)', background: 'none', border: 0, cursor: 'pointer', fontSize: 12, padding: 0 }}
+                            onClick={() => onManageSkillForAttachment({ attachmentId: a.id, name: a.name, ext })}>关联或更换项目绑定…</button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )
+          })}
+          {lastSkillManage && fileAttachments.some(a => a.id === lastSkillManage.attachmentId) && onManageSkillForAttachment && (
+            <div>
+              <button type="button" data-testid="return-skill-settings" style={{ color: 'var(--ac-brand-ink)', background: 'none', border: 0, cursor: 'pointer', fontSize: 12, padding: '2px 4px' }}
+                onClick={() => onManageSkillForAttachment(lastSkillManage)}>
+                ← 返回技能设置
+              </button>
+            </div>
+          )}
+        </div>
+      )}
       <TurnControls clips={clips} change={changeClips} historyRefs={historyRefs} changeHistoryRefs={changeHistoryRefs} id={sessionId} draft={draft} setDraft={setDraft} running={running&&!media.has} error={onError} />
       <div className={styles.editor}>
         <textarea onPaste={e=>{
@@ -512,3 +631,5 @@ export default function Composer({
     </div>
   )
 }
+
+function sourceShort(s: string) { return s === "project" ? "项目级" : s === "user" ? "用户级" : s === "builtin" ? "内置" : s }

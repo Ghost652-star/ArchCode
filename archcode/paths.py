@@ -46,6 +46,11 @@ def application_skills_dir() -> Path:
     return application_data_dir() / "skills"
 
 
+def project_skill_envs_dir(work_dir: str | Path) -> Path:
+    """项目级第三方 Skill 隔离 Python 环境根目录（跟随项目数据目录，支持桌面迁移配置）。"""
+    return project_data_dir(work_dir) / "skill-envs"
+
+
 def project_agents_dir(work_dir: str | Path) -> Path:
     """项目级 agent 定义目录(优先级最高,随 Git 共享;sub-agent-design §4.2)。"""
     return project_data_dir(work_dir) / "agents"

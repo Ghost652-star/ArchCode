@@ -479,6 +479,8 @@ class Agent:
 
         # ── Skills 子系统(skills-design.md 5.2) ─────────────
         self.active_skills: dict[str, str] = {}      # name → 渲染后 SOP(激活集合)
+        self._active_skill_env_dirs: dict[str, str] = {}  # name → 激活时提示的受管环境目录（命令占用保护用）
+        self._skill_env_owner_root: str | None = None     # 仅受管 Worktree 子任务由运行时显式标注可继承的主项目根
         self._skill_loader = None                    # SkillLoader,启动接线时设置
         self._current_conversation: ConversationManager | None = None
 
@@ -991,6 +993,7 @@ class Agent:
             for name in list(self.active_skills):
                 self._tool_registry.unregister_owner(f"skill:{name}")
         self.active_skills.clear()
+        self._active_skill_env_dirs.clear()
         conv = conversation or self._current_conversation
         if conv is not None:
             conv.refresh_active_skills_pin(self.active_skills)
@@ -1823,6 +1826,15 @@ class Agent:
         self.refresh_memory_context(conversation)
         # Skills:保存当前会话引用(供工具触达重钉)+ Task 边界刷新目录与钉住消息
         self._current_conversation = conversation
+        if self._skill_loader and not getattr(self, "_spawned", False):
+            self._skill_loader.refresh_if_changed()
+            available = self._skill_loader.manifests()
+            for name in list(self.active_skills):
+                if name not in available:
+                    if self._tool_registry is not None:
+                        self._tool_registry.unregister_owner(f"skill:{name}")
+                    del self.active_skills[name]
+                    self._active_skill_env_dirs.pop(name, None)
         self._refresh_skill_catalog()
         self._refresh_agent_catalog()
         self.refresh_active_skills_pin(conversation)
@@ -1887,6 +1899,8 @@ class Agent:
         # loop 每轮开头 + 每个 stream 事件点检查 → 立刻退出
         abort = self._abort_event
 
+        from archcode.skills.runtime_env import current_agent_ctx
+        _skill_agent_token = current_agent_ctx.set(self)
         try:
             # 封口保护(§R4):整个 ReAct 循环包在 try/finally 里,
             # 无论正常结束、异常还是被消费方取消(GeneratorExit),都保证不留下
@@ -2490,6 +2504,7 @@ class Agent:
                     )
                     return
         finally:
+            current_agent_ctx.reset(_skill_agent_token)
             seal_dangling_tool_calls(conversation)
             report_context()
 

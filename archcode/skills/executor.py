@@ -73,6 +73,13 @@ class SkillExecutor:
         if body is None:
             return f"Error: skill '{manifest.name}' 的正文读取失败,激活已取消。"
         rendered = substitute_arguments(body, args)
+        from archcode.skills.runtime_env import skill_env_hint
+        fork_env_hint = skill_env_hint(self.agent, manifest.name)
+        if fork_env_hint:
+            rendered += (
+                f"\n\n[运行环境: 本技能关联的项目隔离 Python 环境已就绪（环境 ID：{fork_env_hint.get('env_id', '')}）。"
+                f"需要该环境依赖时请显式使用绝对解释器路径：\"{fork_env_hint['python']}\"；直接运行 python 仍为项目默认环境。]"
+            )
 
         from archcode.agents.tool_filter import (
             SkillDependencyError,
@@ -128,6 +135,11 @@ class SkillExecutor:
             checker, agent._max_iterations,
         )
         sub.is_fork = True
+        if fork_env_hint:
+            try:
+                sub._active_skill_env_dirs = {**(getattr(sub, "_active_skill_env_dirs", None) or {}), manifest.name: fork_env_hint["env_dir"]}
+            except Exception:
+                pass
 
         runner = SubAgentRunner(sub, fork_conv, inject_task=False)
         task_id = task_manager.launch(runner, task="", name=manifest.name)
@@ -221,6 +233,24 @@ class SkillExecutor:
         # 靠它才能解析成可执行的绝对路径(Bash 的 cwd 是 work_dir,不是 Skill 目录)
         root = manifest.skill_dir or manifest.path.parent
         rendered = f"[Skill 根目录: {root}]\n\n{rendered}"
+        from archcode.skills.runtime_env import skill_env_hint
+        hint = skill_env_hint(self.agent, name)
+        if hint:
+            env_py = hint["python"]
+            rendered += (
+                f"\n\n[运行环境: 本技能关联的项目隔离 Python 环境已就绪（环境 ID：{hint.get('env_id', '')}）。\n"
+                f"需要该环境依赖时，请在 Bash/命令中显式使用绝对解释器路径执行，例如：\n"
+                f"  \"{env_py}\" script.py  或  \"{env_py}\" -c \"...\"\n"
+                f"直接运行 python 仍是项目默认环境，不会自动切换到本技能环境。Windows 命令提示符不支持 Linux heredoc。]"
+            )
+            try:
+                dirs = getattr(self.agent, "_active_skill_env_dirs", None)
+                if not isinstance(dirs, dict):
+                    dirs = {}
+                    self.agent._active_skill_env_dirs = dirs
+                dirs[name] = hint["env_dir"]
+            except Exception:
+                pass
 
         # 作者提示:传了参数但模板没有 $ARGUMENTS 占位符 → 参数未嵌入 SOP。
         # 参数仍会作为任务文本进入对话,但 SOP 内插缺失几乎肯定是作者忘了写占位符。

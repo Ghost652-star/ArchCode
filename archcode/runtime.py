@@ -224,7 +224,7 @@ async def connect_mcp(mcp_server_configs: list | None, tool_registry):
 
 def build_child_agent(
     parent, client, system_prompt, registry, checker, max_iterations,
-    inherit_tool_history=False, work_dir=None,
+    inherit_tool_history=False, work_dir=None, skill_env_owner_root=None,
 ) -> Agent:
     """Share policy and connections while keeping each child's mutable state local."""
     from copy import deepcopy
@@ -278,12 +278,18 @@ def build_child_agent(
         child._memory_manager = copy(parent._memory_manager)
         child._memory_manager.auto_extract = False
         child._memory_manager.status = {"state": "idle"}
-    child._skill_loader = parent._skill_loader
+    child._skill_loader = deepcopy(parent._skill_loader)
     if registry and child._skill_loader and registry.get("LoadSkill"):
         registry.get("LoadSkill").set_executor(SkillExecutor(
             agent=child, loader=child._skill_loader, recovery=child._recovery_state,
         ))
     child._spawned = True
+    # F01：只有运行时显式标注的受管 Worktree 归属才允许继承主项目技能环境；
+    # 同目录内派生的普通子任务/技能 Fork 继承父 Agent 已持有的显式归属，绝不按目录前缀或标志猜测。
+    owner = skill_env_owner_root
+    if owner is None and getattr(parent, "_skill_env_owner_root", None) and parent._work_dir is not None and root == parent._work_dir:
+        owner = parent._skill_env_owner_root
+    child._skill_env_owner_root = str(owner) if owner else None
     if inherit_tool_history:
         child._replacement_state = deepcopy(parent._replacement_state)
     return child

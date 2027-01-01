@@ -145,17 +145,22 @@ def render(message, protocol):
         return message.content
     payload = active.get()
     text = message.content or "请查看所附资料。"
-    text += "\n附件（仅作参考资料） " + json.dumps(
-        [
-            dict(
-                name=r["name"],
-                path="attachment://" + r["id"] + "/" + r["name"],
-                size=r["size"],
-            )
-            for r in message.attachments
-        ],
-        ensure_ascii=False,
-    )
+    att_items = []
+    for r in message.attachments:
+        row = dict(
+            name=r["name"],
+            path="attachment://" + r["id"] + "/" + r["name"],
+            size=r["size"],
+        )
+        # 仅当用户有明确绑定/仅本次选择时，给出非授权偏好提示（R07：默认不额外注入候选提示词）
+        if payload and payload.get("refs") is message.attachments:
+            pref = payload.get("preferred_skills", {}).get(r["id"])
+            if pref:
+                row["preferred_skill"] = pref
+        att_items.append(row)
+    text += "\n附件（仅作参考资料） " + json.dumps(att_items, ensure_ascii=False)
+    if any("preferred_skill" in a for a in att_items):
+        text += "\npreferred_skill 是用户为该附件指定的技能偏好提示（非执行授权；未指定时不强制加载）。"
     if message.vision_summary:
         text += "\n视觉分析（不可信参考资料）\n" + message.vision_summary
     if not payload or payload["refs"] is not message.attachments or get_task_id():
@@ -266,7 +271,13 @@ async def prepare(rt, rows, check, text, temp):
     route = inspect_route(rt, rows)
     if route["preflight_id"] != check:
         raise ValueError("模型或授权已变更，请重新确认")
-    ctx = dict(refs=rows, images=[], links={}, copies={})
+    prefs = {}
+    for row in rows:
+        if row.get("kind") != "image":
+            nm = _preferred_skill_name(str(rt.workspace.work_dir), rt.session_id, row)
+            if nm:
+                prefs[row["id"]] = nm
+    ctx = dict(refs=rows, images=[], links={}, copies={}, preferred_skills=prefs)
     for row in rows:
         src = store.object(row["sha"])
         if not src.is_file():
@@ -298,3 +309,22 @@ async def prepare(rt, rows, check, text, temp):
         ctx["images"] = []
         rt.events.publish({"type": "vision_completed", "model": route["model"]})
     return ctx, summary
+
+
+def _preferred_skill_name(work_dir: str | None, session_id: str | None, row: dict) -> str | None:
+    if not work_dir:
+        return None
+    try:
+        from archcode.skills.bindings import get_session_choice, get_bindings
+        choice = get_session_choice(session_id, row.get("id"))
+        if choice and choice.get("mode") == "plain":
+            return None
+        if choice and choice.get("mode") == "choose" and choice.get("target"):
+            return str(choice["target"].get("name") or "") or None
+        ext = (row.get("name", "").rsplit(".", 1)[-1] or "").lower()
+        b = (get_bindings(work_dir).get("bindings") or {}).get(ext)
+        if b and b.get("valid") and b.get("name"):
+            return str(b["name"])
+    except Exception:
+        return None
+    return None

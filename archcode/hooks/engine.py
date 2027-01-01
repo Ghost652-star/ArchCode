@@ -144,6 +144,8 @@ class HookEngine:
             if not isinstance(raw, dict):
                 diagnostics.append(f"[hooks] #{i}: entry is not a mapping, skipped")
                 continue
+            if raw.get("disabled") is True:
+                continue
             hook, diag = _validate(raw, str(raw.get("__source__", "")), i)
             if hook is not None:
                 hooks.append(hook)

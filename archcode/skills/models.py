@@ -24,3 +24,5 @@ class SkillManifest:
     skill_dir: Path | None = None        # 目录型时的 Skill 根目录(tool.json 所在)
     mode: str = "inline"  # "inline"(钉 SOP 进主对话) | "fork"(创建一个子 agent 执行该 skill,随 agents/ 落地)
     context: str = "recent"  # fork 携带父上下文档位:"full" | "recent"(默认) | "none"(仅 fork 生效,inline 忽略)
+    file_types: tuple[str, ...] = ()  # 可选显式声明关联附件扩展名(如 ("pdf",))，不按名称猜测
+    requires: tuple[str, ...] = ()    # 可选显式声明 Python 依赖模块名(如 ("pypdf",))

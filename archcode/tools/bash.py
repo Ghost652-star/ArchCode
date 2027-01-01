@@ -162,6 +162,11 @@ class Bash(Tool):
                 log.warning("verification record failed", exc_info=False)
         job = None
         windows = os.name == "nt"
+        # F03：不整轮覆盖 PATH / 环境；仅在命令运行期间登记本命令涉及的受管环境占用，
+        # 受管解释器由技能 SOP 中的绝对路径显式指定，子进程默认继承宿主环境。
+        from archcode.skills.runtime_env import current_agent_ctx, begin_command_env_usage, end_command_env_usage
+        agent_ctx = current_agent_ctx.get()
+        usage_keys = begin_command_env_usage(agent_ctx, self._work_dir)
         # cmd waits for one line on our private pipe until it belongs to the job.
         command = ("set /p _ARCHCODE_START=>nul & " if windows else "") + params.command
         launch = asyncio.create_task(asyncio.create_subprocess_shell(
@@ -225,6 +230,7 @@ class Bash(Tool):
             _record_effect("failed", None)
             return ToolResult(f"Error launching or managing command: {exc}", is_error=True, status="failed")
         finally:
+            end_command_env_usage(usage_keys, proc)
             if job is not None:
                 job.Close()
             if waiter:

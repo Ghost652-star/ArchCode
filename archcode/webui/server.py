@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -125,6 +126,43 @@ def _registered_workspace(workspace: str):
 register_git_review(app, _registered_workspace)
 
 
+def _raw_mcp_saved(work_dir: Path) -> dict[str, dict]:
+    """直接读三层原始 config.yaml 合并 mcp_servers（不要求 providers 存在）。"""
+    from archcode.paths import application_data_dir, project_data_dir
+
+    merged: dict[str, dict] = {}
+    for path in (
+        application_data_dir() / "config.yaml",
+        project_data_dir(work_dir) / "config.yaml",
+        project_data_dir(work_dir) / "config.local.yaml",
+    ):
+        if not path.exists():
+            continue
+        try:
+            data = _yaml.load(path.read_text(encoding="utf-8")) or {}
+        except Exception:
+            continue
+        raw_list = data.get("mcp_servers")
+        if isinstance(raw_list, list) and raw_list:
+            merged = {
+                str(x["name"]): dict(x)
+                for x in raw_list
+                if isinstance(x, dict) and x.get("name")
+            }
+    return merged
+
+
+def _mcp_signature(cfg) -> tuple:
+    return (
+        getattr(cfg, "command", None) or None,
+        tuple(getattr(cfg, "args", None) or ()),
+        tuple(sorted((getattr(cfg, "env", None) or {}).items())),
+        getattr(cfg, "url", None) or None,
+        tuple(sorted((getattr(cfg, "headers", None) or {}).items())),
+        bool(getattr(cfg, "enabled", True)),
+    )
+
+
 @app.get("/api/mcp/status")
 def api_mcp_status(workspace: str):
     from archcode.config import load_config
@@ -139,6 +177,55 @@ def api_mcp_status(workspace: str):
     except Exception as exc:
         raise HTTPException(400, "配置读取失败，请检查配置文件") from exc
     changed = sorted(k for k in active.keys() | saved.keys() if active.get(k) != saved.get(k))
+    return {"servers": servers, "pending_restart": changed}
+
+
+@app.get("/api/mcp/details")
+async def api_mcp_details(workspace: str, refresh: int = 0):
+    from archcode.config import MCPServerConfig, _parse_mcp_server
+
+    ws = _registered_workspace(workspace)
+    if refresh and ws.mcp_manager is not None:
+        await ws.mcp_manager.check_liveness()
+    mgr_rows = {r["name"]: r for r in ws.mcp_manager.detail_rows()} if ws.mcp_manager is not None else {}
+    active = {s.name: s for s in ws.config.mcp_servers}
+    active_names = list(active.keys())
+    servers = []
+    for s in ws.config.mcp_servers:
+        row = mgr_rows.get(s.name) or {}
+        enabled = bool(getattr(s, "enabled", True))
+        st = row.get("status") or ("idle" if enabled else "disabled")
+        servers.append({
+            "name": s.name,
+            "status": st,
+            "tools": int(row.get("tools") or 0),
+            "tool_names": row.get("tool_names") or [],
+            "error": row.get("error") or "",
+            "enabled": enabled,
+            "transport": "stdio" if s.command else "http",
+            "pending": False,
+        })
+    try:
+        saved_raw = _raw_mcp_saved(ws.work_dir)
+        saved = {k: _parse_mcp_server(v) for k, v in saved_raw.items()}
+    except Exception as exc:
+        raise HTTPException(400, "配置文件中的 mcp_servers 格式无效") from exc
+    changed = sorted(
+        k for k in active.keys() | saved.keys()
+        if (active.get(k) and _mcp_signature(active[k])) != (saved.get(k) and _mcp_signature(saved[k]))
+    )
+    for row in servers:
+        row["pending"] = row["name"] in changed
+    # 磁盘已配置但当前运行态尚未加载（例如禁用后重启前）的服务也列出
+    for k, cfg in saved.items():
+        if k not in active_names:
+            servers.append({
+                "name": k,
+                "status": "disabled" if not cfg.enabled else "idle",
+                "tools": 0, "tool_names": [], "error": "",
+                "enabled": cfg.enabled, "transport": "stdio" if cfg.command else "http",
+                "pending": True,
+            })
     return {"servers": servers, "pending_restart": changed}
 
 
@@ -3082,6 +3169,7 @@ def api_agents(workspace: str | None = None):
             "tools": d.tools,
             "disallowed_tools": d.disallowed_tools,
             "system_prompt": d.system_prompt,
+            "role_model": __import__("archcode.operations", fromlist=["role_model"]).role_model(ws.work_dir, d.agent_type),
         }
         for d in loader.manifests().values()
     ]
@@ -3157,25 +3245,23 @@ async def api_agents_save(scope: str, body: dict, workspace: str | None = None):
     path = target_dir / f"{name}.md"
     path.write_text(md, encoding="utf-8")
     log.info("agent definition saved: %s", path)
-    return {"ok": True, "path": str(path), "restart_required": True}
+    return {"ok": True, "path": str(path), "restart_required": False}
 
 
 @app.delete("/api/agents/{scope}/{agent_type}")
 async def api_agents_delete(scope: str, agent_type: str, workspace: str | None = None):
-    from archcode.agents.loader import AgentLoader
-
-    ws = _workspace_or_error(workspace)
-    loader = AgentLoader(work_dir=ws.work_dir)
-    loader.load_all()
-    defn = loader.get(agent_type)
-    if defn is None:
-        raise HTTPException(404, f"agent not found: {agent_type}")
+    if not _AGENT_NAME_RE.match(agent_type or ""):
+        raise HTTPException(400, "名称不合法")
+    _workspace_or_error(workspace)
     scope_dir = _agents_dir_for(workspace, scope).resolve()
-    if defn.file_path is None or not defn.file_path.resolve().is_relative_to(scope_dir):
-        raise HTTPException(400, "只能删除当前作用域目录内的定义(内置定义不可删)")
-    defn.file_path.unlink()
-    log.info("agent definition deleted: %s", defn.file_path)
-    return {"ok": True, "restart_required": True}
+    target = (scope_dir / f"{agent_type}.md").resolve()
+    if not target.is_relative_to(scope_dir):
+        raise HTTPException(400, "只能删除当前作用域目录内的定义")
+    if not target.is_file():
+        raise HTTPException(404, f"当前作用域内未找到定义（内置或被上层遮蔽的定义不可在此删除）: {agent_type}")
+    target.unlink()
+    log.info("agent definition deleted: %s", target)
+    return {"ok": True, "restart_required": False}
 
 
 # ── 端点:设置(config.yaml 读写,按工作区)────────────────────────────
@@ -3203,13 +3289,63 @@ def _settings_workspace(workspace: str | None) -> Path:
     return _workspace_or_error(workspace).work_dir
 
 
+def _file_version(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return "missing"
+
+
+def _valid_http_url(value: object) -> bool:
+    from urllib.parse import urlparse
+
+    try:
+        u = urlparse(str(value or ""))
+        return u.scheme in ("http", "https") and bool(u.netloc) and not u.username and not u.password
+    except ValueError:
+        return False
+
+
+def _validate_mcp_items(items: list) -> None:
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise HTTPException(400, "mcp_servers 条目必须是对象")
+        name = str(item.get("name") or "").strip()
+        if not name or any(ch.isspace() for ch in name) or len(name) > 64:
+            raise HTTPException(400, "MCP 名称不能为空、含空白或超过 64 字符")
+        if name in seen:
+            raise HTTPException(400, f"mcp_servers 名称重复: {name}")
+        seen.add(name)
+        command = item.get("command")
+        url = item.get("url")
+        if bool(command) == bool(url):
+            raise HTTPException(400, f"{name}: 必须且只能配置 command(stdio) 或 url(HTTP) 之一")
+        if url and not _valid_http_url(url):
+            raise HTTPException(400, f"{name}: url 必须是不含账号密码的 http/https 地址")
+        args = item.get("args")
+        if args is not None and (not isinstance(args, list) or any(not isinstance(a, str) for a in args)):
+            raise HTTPException(400, f"{name}: args 必须是字符串数组")
+        for field_name in ("env", "headers"):
+            val = item.get(field_name)
+            if val is not None and (
+                not isinstance(val, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in val.items())
+            ):
+                raise HTTPException(400, f"{name}: {field_name} 必须是字符串键值对象")
+        if "enabled" in item and not isinstance(item["enabled"], bool):
+            raise HTTPException(400, f"{name}: enabled 必须是布尔值")
+
+
 @app.get("/api/settings/{scope}")
 def api_settings_get(scope: str, workspace: str | None = None):
     path = _scope_path(scope, Path.cwd() if scope == "user" else _settings_workspace(workspace))
     if not path.exists():
-        return {"path": str(path), "data": {}, "exists": False}
-    data = _yaml.load(path.read_text(encoding="utf-8"))
-    return {"path": str(path), "data": data if data is not None else {}, "exists": True}
+        return {"path": str(path), "data": {}, "exists": False, "version": "missing"}
+    try:
+        data = _yaml.load(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise HTTPException(400, "config.yaml 解析失败，请检查 YAML 格式") from exc
+    return {"path": str(path), "data": data if data is not None else {}, "exists": True, "version": _file_version(path)}
 
 
 @app.put("/api/settings/{scope}")
@@ -3219,6 +3355,12 @@ def api_settings_put(scope: str, body: dict, workspace: str | None = None):
     items = (body or {}).get("items")
     if key not in ("providers", "mcp_servers", "hooks") or not isinstance(items, list):
         raise HTTPException(400, "body must be {key, items}")
+    expected_version = (body or {}).get("version")
+    current_version = _file_version(path)
+    if expected_version and expected_version != current_version:
+        raise HTTPException(409, "配置已被其他窗口修改，请重新加载最新配置后合并草稿（草稿未写入）")
+    if key == "mcp_servers":
+        _validate_mcp_items(items)
     if key == "hooks":
         from archcode.hooks.engine import HookEngine
 
@@ -3250,7 +3392,14 @@ def api_settings_put(scope: str, body: dict, workspace: str | None = None):
 
     buf = io.StringIO()
     _yaml.dump(data, buf)
-    path.write_text(buf.getvalue(), encoding="utf-8")
+    tmp_path = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
+    try:
+        tmp_path.write_text(buf.getvalue(), encoding="utf-8")
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    new_version = _file_version(path)
     if key == "providers":
         from archcode.config import load_config
         from archcode.paths import application_data_dir
@@ -3265,7 +3414,7 @@ def api_settings_put(scope: str, body: dict, workspace: str | None = None):
             else:
                 rt.refresh_provider = True
     restart_required = key == "mcp_servers"
-    return {"ok": True, "restart_required": restart_required}
+    return {"ok": True, "path": str(path), "version": new_version, "restart_required": restart_required}
 
 
 def _reload_configurable(sessions) -> dict:
@@ -3286,7 +3435,9 @@ def _reload_configurable(sessions) -> dict:
         counts["sessions"] += 1
 
         sk = getattr(agent, "_skill_loader", None)
-        if sk is not None:
+        if sk is not None and getattr(rt, "running", False):
+            sk._pending_scan = True
+        elif sk is not None:
             counts["skills"] = max(counts["skills"], len(sk.scan()))
 
         al = getattr(agent, "_agent_loader", None)
@@ -3334,6 +3485,675 @@ def api_reload():
     result = _reload_configurable(list(reg.sessions.values()))
     result["diagnostics"] = (diagnostics + result["diagnostics"])[:20]
     return result
+
+
+# ── 设置中心扩展：技能管理/导入、MCP 预览测试、Hook 模拟、项目指令只读 ────────
+
+
+@app.get("/api/skills/manage")
+def api_skills_manage(workspace: str):
+    from archcode.skills.manage import scan_inventory
+
+    ws = _workspace_or_error(workspace)
+    items, diagnostics = scan_inventory(ws.work_dir)
+    return {"items": items, "diagnostics": diagnostics, "project_name": Path(ws.work_dir).name}
+
+
+@app.get("/api/skills/detail")
+def api_skills_detail(workspace: str, id: str):
+    from archcode.skills.manage import get_detail
+
+    ws = _workspace_or_error(workspace)
+    try:
+        return get_detail(ws.work_dir, id)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+
+
+@app.get("/api/skills/preview")
+def api_skills_preview(workspace: str, id: str, file: str = ""):
+    from archcode.skills.manage import preview_file
+
+    ws = _workspace_or_error(workspace)
+    try:
+        return preview_file(ws.work_dir, id, file)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(403, str(exc)) from exc
+
+
+@app.put("/api/skills/enabled")
+def api_skills_enabled(workspace: str, body: dict):
+    from archcode.skills.manage import change_enabled
+
+    ws = _workspace_or_error(workspace)
+    sid = str((body or {}).get("id") or "")
+    try:
+        result = change_enabled(ws.work_dir, sid, bool((body or {}).get("enabled")),
+                                project_only=body.get("project_only") is True)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    # 每轮开始时检查状态，避免在后台线程改写运行中的工具表与对话。
+
+    return result
+
+
+@app.post("/api/skills/import/preview")
+async def api_skills_import_preview(workspace: str, request: Request):
+    from archcode.skills.importing import ImportValidationError, preview_import
+
+    ws = _workspace_or_error(workspace)
+    form = await request.form()
+    uploads = [v for v in form.getlist("files") if hasattr(v, "read")]
+    raw_paths = [str(v) for v in form.getlist("paths")]
+    scope = str(form.get("scope") or "project")
+    if not uploads:
+        raise HTTPException(400, "未选择导入文件")
+    if len(uploads) > 500:
+        raise HTTPException(400, "单次导入文件数量不能超过 500")
+    payloads: list[bytes] = []
+    for upload in uploads:
+        data = await upload.read(32 * 1024 * 1024 + 1)
+        if len(data) > 32 * 1024 * 1024:
+            raise HTTPException(400, "文件超过大小上限")
+        payloads.append(data)
+    try:
+        return preview_import(ws.work_dir, payloads, raw_paths, scope)
+    except ImportValidationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/skills/import/confirm")
+def api_skills_import_confirm(workspace: str, body: dict):
+    from archcode.skills.importing import (
+        ImportConflictError,
+        ImportValidationError,
+        confirm_import,
+    )
+
+    ws = _workspace_or_error(workspace)
+    try:
+        return confirm_import(
+            ws.work_dir,
+            str((body or {}).get("token") or ""),
+            str((body or {}).get("scope") or "project"),
+            bool((body or {}).get("overwrite")),
+        )
+    except ImportConflictError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except ImportValidationError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/skills/import/cancel")
+def api_skills_import_cancel(workspace: str, body: dict):
+    from archcode.skills.importing import cancel_import
+
+    ws = _workspace_or_error(workspace)
+    cancel_import(ws.work_dir, str((body or {}).get("token") or ""))
+    return {"ok": True}
+
+
+@app.get("/api/skills/attachment-match")
+def api_skills_attachment_match(workspace: str, ext: str, attachment_id: str = "", session_id: str = ""):
+    from archcode.skills.manage import attachment_match
+
+    ws = _workspace_or_error(workspace)
+    try:
+        return attachment_match(ws.work_dir, ext, attachment_id=attachment_id or None, session_id=session_id or None)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+def _check_not_migrating():
+    if _registry().writes_frozen:
+        raise HTTPException(409, "数据目录正在迁移或即将重启，暂不能修改运行环境或绑定")
+
+
+@app.get("/api/skills/bindings")
+def api_skills_bindings_get(workspace: str):
+    from archcode.skills.bindings import get_bindings, BindingError
+
+    ws = _workspace_or_error(workspace)
+    try:
+        return get_bindings(ws.work_dir)
+    except BindingError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.put("/api/skills/bindings")
+def api_skills_bindings_put(workspace: str, body: dict):
+    from archcode.skills.bindings import set_binding, BindingConflict, BindingError, entry_identity
+    from archcode.skills.manage import decode_skill_id
+
+    ws = _workspace_or_error(workspace)
+    body = body or {}
+    ext = str(body.get("ext") or "")
+    source = str(body.get("source") or "")
+    entry = str(body.get("entry") or "")
+    skill_id = str(body.get("skill_id") or "")
+    if skill_id:
+        try:
+            path = decode_skill_id(ws.work_dir, skill_id)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        found_src = ""
+        for s, d in SkillLoader(ws.work_dir)._layer_dirs():
+            if path.is_relative_to(d.resolve()):
+                found_src = s
+                break
+        if not found_src:
+            raise HTTPException(400, "技能来源目录无效")
+        source = found_src
+        entry = entry_identity(ws.work_dir, path, source)
+    expected_sha = body.get("sha256")
+    if not expected_sha and skill_id:
+        import hashlib as _hl
+        expected_sha = _hl.sha256(path.read_bytes()).hexdigest()
+    try:
+        rev = int(body.get("revision", 0))
+        res = set_binding(
+            ws.work_dir, ext, source, entry,
+            expected_revision=rev, expected_sha256=expected_sha,
+            confirm_changed=bool(body.get("confirm_changed")),
+        )
+        from archcode.skills.runtime_env import link_skills_to_env
+        b_rec = (res.get("bindings") or {}).get(ext)
+        if b_rec and b_rec.get("name"):
+            link_skills_to_env(ws.work_dir, [b_rec["name"]])
+        return res
+    except BindingConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except BindingError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.delete("/api/skills/bindings")
+def api_skills_bindings_delete(workspace: str, ext: str, revision: int = 0):
+    from archcode.skills.bindings import remove_binding, BindingConflict, BindingError
+
+    ws = _workspace_or_error(workspace)
+    try:
+        return remove_binding(ws.work_dir, ext, revision)
+    except BindingConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except BindingError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/sessions/{session_id}/attachment-skill-choice")
+def api_attachment_skill_choice(session_id: str, body: dict):
+    from archcode.attachments.store import Store
+    from archcode.skills.bindings import set_session_choice, BindingError, entry_identity
+    from archcode.skills.manage import decode_skill_id
+
+    rt = _session_or_error(session_id)
+    body = body or {}
+    att_id = str(body.get("attachment_id") or "")
+    action = str(body.get("action") or "")
+    try:
+        Store(rt.workspace.work_dir).resolve(rt.session_id, [att_id])
+    except ValueError:
+        raise HTTPException(400, "附件不属于该会话或已失效") from None
+    target = None
+    if action == "choose":
+        sid = str(body.get("skill_id") or "")
+        try:
+            path = decode_skill_id(rt.workspace.work_dir, sid)
+        except LookupError as exc:
+            raise HTTPException(404, str(exc)) from exc
+        from archcode.skills.loader import SkillLoader
+        src = ""
+        for s, d in SkillLoader(rt.workspace.work_dir)._layer_dirs():
+            if path.is_relative_to(d.resolve()):
+                src = s
+                break
+        target = {"source": src, "entry": entry_identity(rt.workspace.work_dir, path, src), "name": path.stem if path.name != "SKILL.md" else path.parent.name}
+    try:
+        set_session_choice(session_id, att_id, action, target)
+    except BindingError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return {"ok": True, "choice": action, "target": target}
+
+
+# ── 技能隔离运行环境与依赖检测/受控安装 ─────────────────────────────
+
+
+@app.get("/api/skill-envs/interpreters")
+def api_skill_envs_interpreters():
+    from archcode.skills.runtime_env import discover_interpreters
+
+    return {"interpreters": discover_interpreters()}
+
+
+@app.post("/api/skill-envs/validate-interpreter")
+def api_skill_envs_validate(body: dict):
+    from archcode.skills.runtime_env import validate_interpreter, EnvError
+
+    try:
+        return {"ok": True, "interpreter": validate_interpreter(str((body or {}).get("path") or ""))}
+    except EnvError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/skill-envs/status")
+def api_skill_envs_status(workspace: str):
+    from archcode.skills.runtime_env import get_env_status, EnvError
+
+    ws = _workspace_or_error(workspace)
+    try:
+        return get_env_status(ws.work_dir)
+    except EnvError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/api/skill-envs/recipes")
+def api_skill_envs_recipes():
+    from archcode.skills.deps import RECIPES
+
+    return {"recipes": [
+        {k: r.get(k) for k in ("id", "title", "installable", "formats", "packages", "scope")}
+        for r in RECIPES.values()
+    ]}
+
+
+@app.post("/api/skill-envs/prepare")
+async def api_skill_envs_prepare(body: dict):
+    from archcode.skills.runtime_env import create_isolated_env, link_skills_to_env, get_env_status, EnvError
+    from archcode.skills.bindings import get_bindings
+    from archcode.skills.installer import rebuild_environment
+
+    _check_not_migrating()
+    body = body or {}
+    workspace = str(body.get("workspace") or "")
+    ws = _workspace_or_error(workspace)
+    try:
+        if body.get("rebuild"):
+            return await asyncio.to_thread(rebuild_environment, ws.work_dir)
+        interpreter = str(body.get("interpreter") or "")
+        result = await asyncio.to_thread(create_isolated_env, ws.work_dir, interpreter)
+        # 已绑定的技能自动关联到环境
+        b = get_bindings(ws.work_dir).get("bindings") or {}
+        names = [v["name"] for v in b.values() if v.get("name")]
+        if names:
+            link_skills_to_env(ws.work_dir, names)
+        return {"ok": True, **result, "status": get_env_status(ws.work_dir)}
+    except EnvError as exc:
+        msg = str(exc)
+        status = 409 if ("正在执行" in msg or "并发" in msg or "已变化" in msg or "过期" in msg) else 400
+        raise HTTPException(status, msg) from exc
+
+
+@app.post("/api/skill-envs/link-skill")
+def api_skill_envs_link(body: dict):
+    from archcode.skills.runtime_env import link_skills_to_env
+
+    _check_not_migrating()
+    body = body or {}
+    ws = _workspace_or_error(str(body.get("workspace") or ""))
+    name = str(body.get("skill_name") or "").strip()
+    if name:
+        link_skills_to_env(ws.work_dir, [name])
+    return {"ok": True}
+
+
+@app.post("/api/skills/deps-check")
+def api_skills_deps_check(workspace: str, body: dict):
+    from archcode.skills.deps import requirements_from_names, requirements_for_recipe, summary_for_environment, RECIPES
+    from archcode.skills.manage import _parse_at, decode_skill_id
+
+    ws = _workspace_or_error(workspace)
+    body = body or {}
+    sid = str(body.get("skill_id") or "")
+    try:
+        path = decode_skill_id(ws.work_dir, sid)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    m, _ = _parse_at(path, ws.work_dir)
+    reqs = requirements_from_names(list(m.requires) if m else [])
+    req_keys = {r["key"] for r in reqs}
+    selected_recipes = []
+    for rid in body.get("recipe_ids") or []:
+        if rid not in RECIPES:
+            raise HTTPException(400, f"未知配方: {rid}")
+        selected_recipes.append(rid)
+        for r in requirements_for_recipe(rid):
+            if r["key"] not in req_keys:
+                reqs.append(r)
+                req_keys.add(r["key"])
+    return {
+        "skill_name": m.name if m else "",
+        "skill_sha256": m.checksum if m else "",
+        "recipes_checked": selected_recipes,
+        "env": summary_for_environment(ws.work_dir, reqs),
+    }
+
+
+@app.post("/api/skill-envs/install/preview")
+def api_skill_envs_install_preview(body: dict):
+    from archcode.skills.installer import preview_install
+    from archcode.skills.runtime_env import EnvError
+
+    ws = _workspace_or_error(str((body or {}).get("workspace") or ""))
+    try:
+        return preview_install(ws.work_dir, str((body or {}).get("recipe_id") or ""))
+    except EnvError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.post("/api/skill-envs/install")
+def api_skill_envs_install_start(body: dict):
+    from archcode.skills.installer import confirm_and_start_install
+    from archcode.skills.runtime_env import EnvError
+
+    _check_not_migrating()
+    ws = _workspace_or_error(str((body or {}).get("workspace") or ""))
+    try:
+        return confirm_and_start_install(ws.work_dir, str((body or {}).get("token") or ""))
+    except EnvError as exc:
+        msg = str(exc)
+        status = 409 if ("并发" in msg or "已变化" in msg or "过期" in msg or "正在执行" in msg) else 400
+        raise HTTPException(status, msg) from exc
+
+
+@app.get("/api/skill-envs/install/status")
+def api_skill_envs_install_status(workspace: str):
+    from archcode.skills.installer import get_install_status
+
+    ws = _workspace_or_error(workspace)
+    return get_install_status(ws.work_dir)
+
+
+@app.post("/api/skill-envs/install/cancel")
+def api_skill_envs_install_cancel(body: dict):
+    from archcode.skills.installer import cancel_install
+
+    ws = _workspace_or_error(str((body or {}).get("workspace") or ""))
+    return cancel_install(ws.work_dir, str((body or {}).get("job_id") or "") or None)
+
+
+@app.post("/api/skill-envs/cleanup")
+def api_skill_envs_cleanup(body: dict):
+    from archcode.skills.installer import cleanup_inactive_envs
+    from archcode.skills.runtime_env import EnvError
+
+    _check_not_migrating()
+    body = body or {}
+    ws = _workspace_or_error(str(body.get("workspace") or ""))
+    try:
+        return cleanup_inactive_envs(
+            ws.work_dir, confirm=bool(body.get("confirm")),
+            preview_token=body.get("token"), ids=body.get("ids"),
+        )
+    except EnvError as exc:
+        msg = str(exc)
+        status = 409 if ("过期" in msg or "变化" in msg or "正在执行" in msg) else 400
+        raise HTTPException(status, msg) from exc
+
+
+# 供绑定端点使用的 loader 导入
+from archcode.skills.loader import SkillLoader  # noqa: E402
+
+
+def _mcp_import_object_pairs(pairs):
+    seen = {}
+    for k, v in pairs:
+        if k in seen:
+            seen[f"__dup__{k}"] = v
+        else:
+            seen[k] = v
+    return seen
+
+
+@app.post("/api/mcp/import-preview")
+def api_mcp_import_preview(body: dict):
+    from urllib.parse import urlparse
+
+    text = str((body or {}).get("text") or "")
+    scope = str((body or {}).get("scope") or "project")
+    workspace = str((body or {}).get("workspace") or "")
+    if len(text) > 256 * 1024:
+        raise HTTPException(400, "JSON 文本过大")
+    if scope not in ("user", "project"):
+        raise HTTPException(400, "作用域只能是 user 或 project")
+    existing_names: set[str] = set()
+    if workspace:
+        ws = _workspace_or_error(workspace)
+        p = _scope_path(scope, ws.work_dir)
+        if p.exists():
+            data = _yaml.load(p.read_text(encoding="utf-8")) or {}
+            for item in (data.get("mcp_servers") or []):
+                if isinstance(item, dict) and item.get("name"):
+                    existing_names.add(str(item["name"]))
+
+    try:
+        parsed = json.loads(text, object_pairs_hook=_mcp_import_object_pairs)
+    except ValueError:
+        raise HTTPException(400, "JSON 格式无效，请检查语法") from None
+
+    if not isinstance(parsed, dict):
+        raise HTTPException(400, "需要 JSON 对象，如 {\"mcpServers\": {...}}")
+    servers = parsed.get("mcpServers") if "mcpServers" in parsed else parsed
+    if not isinstance(servers, dict) or not servers:
+        raise HTTPException(400, "未找到非空的 mcpServers 对象")
+
+    items: list[dict] = []
+    errors: list[dict] = []
+    warnings: list[str] = []
+    seen_names: set[str] = set()
+    allowed_common = {"type", "transport", "command", "args", "env", "url", "headers", "enabled", "disabled"}
+
+    for raw_name, cfg in servers.items():
+        name = str(raw_name)
+        item_errors: list[str] = []
+        item_warnings: list[str] = []
+        if name.startswith("__dup__"):
+            clean = name[len("__dup__"):]
+            item_errors.append(f"JSON 中服务名重复: {clean}")
+            name = clean
+        elif name in seen_names:
+            item_errors.append(f"服务名重复: {name}")
+        seen_names.add(name)
+        if not name.strip() or any(c.isspace() for c in name) or len(name) > 64:
+            item_errors.append("名称不能为空、含空白或超过 64 字符")
+        if not isinstance(cfg, dict):
+            item_errors.append("服务配置必须是 JSON 对象")
+            errors.append({"name": name, "message": "；".join(item_errors)})
+            continue
+
+        unsupported = sorted(k for k in cfg.keys() if k not in allowed_common and not k.startswith("__dup__"))
+        if unsupported:
+            item_errors.append("不支持的字段: " + "、".join(unsupported) + "（请删除后重试）")
+
+        t = cfg.get("type", cfg.get("transport"))
+        if t is not None and str(t).lower() not in ("stdio", "http", "streamable-http", "streamable_http"):
+            item_errors.append(f"不支持的传输类型: {t}（仅支持 stdio 与 streamable http）")
+
+        command = cfg.get("command")
+        url = cfg.get("url")
+        args = cfg.get("args")
+        env = cfg.get("env")
+        headers = cfg.get("headers")
+
+        if command and url:
+            item_errors.append("不能同时配置 command 与 url")
+        entry: dict = {"name": name.strip(), "enabled": False}
+        if command:
+            if not isinstance(command, str) or not command.strip():
+                item_errors.append("command 必须是非空字符串")
+            else:
+                entry["command"] = command
+            if args is not None:
+                if not isinstance(args, list) or any(not isinstance(a, str) for a in args):
+                    item_errors.append("args 必须是字符串数组")
+                else:
+                    entry["args"] = list(args)
+            if env is not None:
+                if not isinstance(env, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in env.items()):
+                    item_errors.append("env 必须是字符串键值对象")
+                else:
+                    entry["env"] = dict(env)
+        elif url:
+            u = urlparse(str(url))
+            if u.scheme not in ("http", "https") or not u.netloc or u.username or u.password:
+                item_errors.append("url 必须是不含账号密码的 http/https 地址")
+            else:
+                entry["url"] = str(url)
+            if headers is not None:
+                if not isinstance(headers, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in headers.items()):
+                    item_errors.append("headers 必须是字符串键值对象")
+                else:
+                    entry["headers"] = dict(headers)
+        else:
+            item_errors.append("缺少 command(stdio) 或 url(HTTP)")
+
+        if "disabled" in cfg and not isinstance(cfg["disabled"], bool):
+            item_errors.append("disabled 必须是布尔值")
+        if name in existing_names:
+            item_errors.append(f"当前作用域已存在同名服务 {name}（导入默认新建禁用项，请先重命名或移除原有项）")
+
+        items.append({"config": entry, "transport": "stdio" if command else "http", "errors": item_errors})
+        for m in item_errors:
+            errors.append({"name": name, "message": m})
+        warnings.extend(f"{name}: {w}" for w in item_warnings)
+
+    return {"ok": not errors, "items": items, "errors": errors, "warnings": warnings}
+
+
+@app.post("/api/mcp/test")
+async def api_mcp_test(body: dict):
+    from archcode.config import _parse_mcp_server
+    from archcode.mcp.client import MCPClient
+    from archcode.mcp.manager import sanitize_mcp_error
+
+    raw = (body or {}).get("config") or {}
+    if not isinstance(raw, dict):
+        raise HTTPException(400, "缺少 config")
+    try:
+        cfg = _parse_mcp_server(raw)
+        _validate_mcp_items([raw])
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(400, "MCP 配置格式无效") from exc
+
+    async def probe():
+        client = MCPClient(cfg)
+        try:
+            await client.connect()
+            tools = await client.list_tools()
+            return {"ok": True, "tools": [str(getattr(t, "name", "")) for t in tools], "error": ""}
+        except Exception as exc:
+            return {"ok": False, "tools": [], "error": sanitize_mcp_error(exc, cfg)}
+        finally:
+            await client.close()
+
+    try:
+        return await asyncio.wait_for(probe(), timeout=15)
+    except asyncio.TimeoutError:
+        return {"ok": False, "tools": [], "error": "连接超时（15 秒），资源已回收"}
+
+
+@app.post("/api/hooks/simulate")
+def api_hooks_simulate(body: dict):
+    from archcode.hooks.conditions import ConditionGroup
+    from archcode.hooks.models import HookContext
+
+    cond_text = str((body or {}).get("condition") or "").strip()
+    event = str((body or {}).get("event") or "").strip()[:64]
+    tool_name = str((body or {}).get("tool_name") or "").strip()[:128]
+    raw_args = (body or {}).get("args")
+    tool_args = {str(k)[:64]: str(v)[:200] for k, v in list(raw_args.items())[:20]} if isinstance(raw_args, dict) else {}
+    file_path = str((body or {}).get("file_path") or "")[:400]
+    if not cond_text:
+        return {"status": "matched", "detail": "条件留空：每次事件都会触发（仅条件判断，未执行任何动作）"}
+    if len(cond_text) > 2000:
+        return {"status": "error", "detail": "条件表达式过长"}
+    try:
+        group = ConditionGroup.parse(cond_text)
+        ctx = HookContext(event_name=event, tool_name=tool_name, tool_args=tool_args, file_path=file_path)
+        ok = group.evaluate(ctx)
+        return {
+            "status": "matched" if ok else "not_matched",
+            "detail": ("匹配成功 · 满足触发条件" if ok else "未匹配 · 不会触发") + "（仅模拟条件，未执行命令/HTTP/模型）",
+        }
+    except ValueError as exc:
+        return {"status": "error", "detail": f"表达式错误: {exc}"}
+
+
+def _instruction_candidates(work_dir: Path) -> list[dict]:
+    from archcode.paths import application_data_dir
+
+    return [
+        {"priority": 1, "label": "项目共享指令 AGENTS.md", "path": work_dir / "AGENTS.md", "origin": "项目根目录"},
+        {"priority": 2, "label": "项目本地指令 .archcode/AGENTS.md", "path": work_dir / ".archcode" / "AGENTS.md", "origin": "项目 .archcode"},
+        {"priority": 3, "label": "用户级指令 AGENTS.md", "path": application_data_dir() / "AGENTS.md", "origin": "用户级（所有项目）"},
+    ]
+
+
+@app.get("/api/instructions")
+def api_instructions(workspace: str):
+    from archcode.memory.instructions import InstructionDocumentLoader
+
+    ws = _workspace_or_error(workspace)
+    candidates = _instruction_candidates(ws.work_dir)
+    try:
+        result = InstructionDocumentLoader().load(Path(ws.work_dir))
+        compile_error = ""
+    except Exception as exc:
+        result = None
+        compile_error = f"指令编译失败: {type(exc).__name__}"
+    loaded_paths = {s.path.resolve() for s in result.loaded_sources} if result else set()
+    diags = list(result.diagnostics) if result else []
+    rows = []
+    for c in candidates:
+        p = c["path"].resolve()
+        exists = p.is_file()
+        included = p in loaded_paths
+        own_diags = [d for d in diags if d.source_path.resolve() == p]
+        reason = ""
+        if included:
+            reason = "已纳入上下文"
+        elif own_diags:
+            reason = own_diags[0].message
+        elif not exists:
+            reason = "文件不存在"
+        elif compile_error:
+            reason = compile_error
+        else:
+            reason = "未确认纳入原因"
+        rows.append({
+            "priority": c["priority"],
+            "label": c["label"],
+            "origin": c["origin"],
+            "path": str(p),
+            "exists": exists,
+            "loaded": included,
+            "in_context": included if exists else False,
+            "reason": reason,
+        })
+    return {
+        "items": rows,
+        "compiled": bool(result and result.compiled_text.strip()),
+        "diagnostics": [d.message for d in diags][:20],
+    }
+
+
+@app.get("/api/instructions/content")
+def api_instructions_content(workspace: str, index: int):
+    ws = _workspace_or_error(workspace)
+    candidates = _instruction_candidates(ws.work_dir)
+    if index < 0 or index >= len(candidates):
+        raise HTTPException(400, "无效的指令序号")
+    p = candidates[index]["path"].resolve()
+    if not p.is_file():
+        raise HTTPException(404, "文件不存在")
+    if p.stat().st_size > 256 * 1024:
+        raise HTTPException(400, "文件过大，请在编辑器中查看")
+    return {"path": str(p), "label": candidates[index]["label"], "content": p.read_text(encoding="utf-8-sig", errors="replace")}
 
 
 # ── 端点:工作区文件(只读浏览,圈定在工作区内)────────────────────────
@@ -3486,6 +4306,8 @@ def create_web_server(work_dir: Path | None, config) -> FastAPI:
     """装配入口:注册启动工作区(work_dir=None = 空启动),清扫空会话,挂静态前端。"""
     global STATE, STARTUP_WORK_DIR
     STATE = ServerState(providers=config.providers)
+    from archcode.skills import env_coord as _env_coord
+    _env_coord.set_frozen_check(lambda: bool(STATE is not None and STATE.registry.writes_frozen))
     registry = STATE.registry
     if work_dir is not None:
         STARTUP_WORK_DIR = Path(work_dir).resolve()
