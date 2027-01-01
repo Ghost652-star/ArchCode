@@ -37,7 +37,11 @@ from archcode.memory import (
     InstructionDocumentLoader,
     MemoryManager,
 )
-from archcode.prompts import append_project_instructions, build_plan_mode_reminder
+from archcode.prompts import (
+    append_project_instructions,
+    build_plan_mode_reminder,
+    build_progress_reminder,
+)
 from archcode.paths import project_data_dir
 from archcode.tools.base import MAX_OUTPUT_CHARS, ToolResult
 from archcode.tools import Bash, Glob, Grep
@@ -1949,6 +1953,12 @@ class Agent:
                             iteration=iteration,
                         )
                     )
+
+                # 长任务中途进度核对（advisory）：提示区分"还有明确步骤"与
+                # "关键结果已获得但反复核对"，不按工具或固定次数强制停止。
+                progress_reminder = build_progress_reminder(iteration)
+                if progress_reminder is not None:
+                    conversation.add_system_reminder(progress_reminder)
 
                 # ── 队员邮箱注入(teams §5.3):每轮 Loop 开头 drain 未读消息 ──
                 mailbox_drain = getattr(self, "_mailbox_drain", None)

@@ -100,6 +100,13 @@ UI 或前端改动,起本地 dev server 在浏览器里测过再汇报完成。
 汇报完成前真的验证:跑测试、跑脚本、看输出。验证不了就直接说,
 别假报完成。
 
+验证要有终点。关键结果已经拿到后,如果仍不确定的只剩个别点
+(如识别出的字符、数字、归属),只做一次简单核对(例如换一种参数再识别一次);
+仍不能确定就直接向用户汇报已确认的结果,并明确标出不确定的点、依据和可选下一步,
+不要把不确定性当成任务未完成。不要写脚本逐字切分字形、渲染字符画或逐像素比对来人工辨识,
+也不要把一次核对展开成多轮分析脚本。用户明确要求逐字校对,以及正常的分页读取、
+失败重试和修复后的复验,不在此限。
+
 不通过的事照实说:测试失败就说失败 + 相关输出。""",
 )
 
@@ -198,6 +205,11 @@ def environment_section(work_dir: str | None) -> PromptSection:
         f"- 操作系统: {platform.system()} {platform.release()}",
         f"- 当前时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
     ]
+    if platform.system() == "Windows":
+        lines.append(
+            "- 本地系统能力: Windows 自带命令行外壳、.NET 与 WinRT 组件（如 Windows.Media.Ocr、图像处理等）。"
+            "缺少第三方 Python 库或命令行工具时,先探测系统已有能力,不要仅凭第三方包缺失就断定做不到。"
+        )
     return PromptSection(
         name="Environment",
         priority=70,

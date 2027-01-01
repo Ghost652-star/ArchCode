@@ -96,6 +96,29 @@ def append_project_instructions(base_prompt: str, compiled_instructions: str) ->
 # ---------------------------------------------------------------------------
 
 
+_PROGRESS_REMINDER_START = 12
+_PROGRESS_REMINDER_EVERY = 8
+
+
+def build_progress_reminder(iteration: int) -> str | None:
+    """长任务的中途进度提醒（advisory，不阻断任何工具）。
+
+    仅在第 12、20、28……轮触发一次。用于提醒模型区分"还有明确步骤"与
+    "关键结果已获得但仍在反复核对"；不会按工具名或结果内容强制停止。
+    """
+    if iteration < _PROGRESS_REMINDER_START:
+        return None
+    if (iteration - _PROGRESS_REMINDER_START) % _PROGRESS_REMINDER_EVERY:
+        return None
+    return (
+        f"[进度核对] 已连续执行 {iteration} 轮工具调用。请先判断任务是否已有可用结果：\n"
+        "- 如果关键结果已获得，剩余不确定只集中在个别细节，请只用已有结果收尾，并明确标出不确定的点、依据和可选下一步；"
+        "最多做一次简单核对，不要写脚本做逐字/逐像素或字形比对，也不要把一次核对展开成多轮分析。\n"
+        "- 如果缺少某项能力且无法安全获得，请说明限制和可选下一步，不要用低效替代方案反复尝试。\n"
+        "- 如果任务确实还有未完成的明确步骤（如分页读取、失败修复后的复验或用户明确要求的逐项校对），继续执行即可。"
+    )
+
+
 _PLAN_MODE_FULL_REMINDER_INTERVAL = 5
 
 
